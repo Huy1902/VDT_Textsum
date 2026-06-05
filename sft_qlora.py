@@ -195,14 +195,14 @@ def main():
         "test": os.path.join(args.data_dir, "test.jsonl"),
     }
     dataset = load_dataset("json", data_files=data_files)
-    
+
     # ── 2b. Subset for testing if requested ──────────
     if args.test_samples > 0:
         print(f"\n[TEST MODE] Subsetting datasets to {args.test_samples} samples...")
         for split in dataset.keys():
             n = min(args.test_samples, len(dataset[split]))
             dataset[split] = dataset[split].select(range(n))
-    
+
     print(f"Dataset loaded: {dataset}")
 
     # Format into chat template strings
@@ -216,8 +216,12 @@ def main():
     # ── 3. Quantization config ───────────────
     bnb_config = None
     if args.use_4bit:
-        # T4 GPUs often crash with CUBLAS_STATUS_EXECUTION_FAILED when compute_dtype is float16
-        compute_dtype = torch.float16 if torch.cuda.is_bf16_supported() else torch.float32
+        # FIX 1: T4 (Turing, no bf16) must use float32 as the compute dtype for
+        # 4-bit dequantization. Using float16 here causes CUBLAS_STATUS_EXECUTION_FAILED
+        # because bitsandbytes dequantizes to fp16 and passes it straight into a
+        # cublasGemmEx fp16 call, which T4 cannot handle reliably.
+        # Rule: use bfloat16 on Ampere+ (bf16-capable), float32 on everything else.
+        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -236,15 +240,19 @@ def main():
         args.model_name,
         quantization_config=bnb_config,
         device_map=device_map,
-        dtype=torch.float16 if HAS_CUDA else torch.float32,
+        torch_dtype=torch.float16 if HAS_CUDA else torch.float32,  # FIX 2: use torch_dtype, not dtype
         trust_remote_code=True,
         attn_implementation="eager",  # "flash_attention_2" if Ampere+, T4 uses eager
     )
-    
-    # HF Trainer automatically wraps models in DataParallel if torch.cuda.device_count() > 1
-    # DataParallel crashes with 4-bit models. We force is_model_parallel to bypass this.
-    if HAS_CUDA and "LOCAL_RANK" not in os.environ and torch.cuda.device_count() > 1:
+
+    # FIX 3: Always set is_model_parallel=True on multi-GPU to prevent HF Trainer from
+    # wrapping a 4-bit PEFT model in DataParallel, which crashes (device mismatch +
+    # bitsandbytes does not support DataParallel replication).
+    # This must be set unconditionally whenever device_count > 1, not just when
+    # LOCAL_RANK is absent — the original guard was too narrow.
+    if HAS_CUDA and torch.cuda.device_count() > 1:
         model.is_model_parallel = True
+
     model.config.use_cache = False  # incompatible with gradient checkpointing
 
     if args.use_4bit:
