@@ -1,0 +1,11 @@
+.env
+raw_data/
+vietnews-master/
+ViMs-Dataset-master/
+vlsp/
+wikilingua/
+ref/
+data_splits/
+checkpoints/
+eval_results/
+wandb/
