@@ -223,13 +223,10 @@ def main():
     # ── 3. Quantization config ───────────────
     bnb_config = None
     if args.use_4bit:
-        # bnb_4bit_compute_dtype must match the AMP dtype used for training (fp16/bf16).
-        # A mismatch here causes the GradScaler to crash with dtype mismatch errors.
-        compute_dtype = torch.bfloat16 if args.bf16 else torch.float16
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=compute_dtype,
+            bnb_4bit_compute_dtype=torch.float16,  # hardcode float16, no condition
             bnb_4bit_use_double_quant=True,  # nested quantization saves ~0.4 bits/param
         )
 
