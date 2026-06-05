@@ -150,6 +150,13 @@ def main():
         args.bf16 = False
         args.gradient_checkpointing = False
 
+    if HAS_CUDA and "LOCAL_RANK" not in os.environ and torch.cuda.device_count() > 1:
+        # Restrict to GPU 0 only when not launched via accelerate.
+        # Prevents Trainer's DataParallel from scattering inputs to GPU:1
+        # while 4-bit model weights live on GPU:0 → illegal memory access.
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        print("⚠ Multi-GPU detected without accelerate. Restricting to GPU 0 to prevent DataParallel crash.")
+
     # T4 does NOT support bf16 — force fp16
     if HAS_CUDA and args.bf16 and not torch.cuda.is_bf16_supported():
         print("⚠ bf16 not supported on this GPU, falling back to fp16")
@@ -216,12 +223,9 @@ def main():
     # ── 3. Quantization config ───────────────
     bnb_config = None
     if args.use_4bit:
-        # FIX 1: T4 (Turing, no bf16) must use float32 as the compute dtype for
-        # 4-bit dequantization. Using float16 here causes CUBLAS_STATUS_EXECUTION_FAILED
-        # because bitsandbytes dequantizes to fp16 and passes it straight into a
-        # cublasGemmEx fp16 call, which T4 cannot handle reliably.
-        # Rule: use bfloat16 on Ampere+ (bf16-capable), float32 on everything else.
-        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
+        # bnb_4bit_compute_dtype must match the AMP dtype used for training (fp16/bf16).
+        # A mismatch here causes the GradScaler to crash with dtype mismatch errors.
+        compute_dtype = torch.bfloat16 if args.bf16 else torch.float16
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
