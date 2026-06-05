@@ -292,6 +292,7 @@ def main():
         max_length=args.max_length,
         dataset_text_field="text",
         packing=True,         # pack multiple short examples into one sequence for efficiency
+        packing_strategy="wrapped", # Prevents `padding_free=True` which flattens the batch and OOMs eager attention
         seed=args.seed,
         report_to="wandb",
         optim="paged_adamw_8bit" if HAS_CUDA and args.use_4bit else "adamw_torch",
