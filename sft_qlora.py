@@ -58,6 +58,8 @@ def parse_args():
     # Data
     p.add_argument("--data_dir", type=str, default="data_splits",
                     help="Directory containing train.jsonl, val.jsonl, test.jsonl")
+    p.add_argument("--test_samples", type=int, default=0,
+                    help="If > 0, subset the datasets to this many samples for fast pipeline testing.")
     p.add_argument("--max_length", type=int, default=1536,
                     help="Maximum sequence length (input + output). 1536 fits T4 16GB well.")
 
@@ -193,6 +195,14 @@ def main():
         "test": os.path.join(args.data_dir, "test.jsonl"),
     }
     dataset = load_dataset("json", data_files=data_files)
+    
+    # ── 2b. Subset for testing if requested ──────────
+    if args.test_samples > 0:
+        print(f"\n[TEST MODE] Subsetting datasets to {args.test_samples} samples...")
+        for split in dataset.keys():
+            n = min(args.test_samples, len(dataset[split]))
+            dataset[split] = dataset[split].select(range(n))
+    
     print(f"Dataset loaded: {dataset}")
 
     # Format into chat template strings
