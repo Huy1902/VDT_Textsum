@@ -117,18 +117,12 @@ SYSTEM_PROMPT = (
 
 
 def format_chat(example, tokenizer):
-    """Convert a single example into the chat-template string.
-
-    Returns a dict with a single key "text" containing the fully formatted
-    conversation (including the assistant's response) so that SFTTrainer can
-    tokenize it directly.
-    """
+    """Convert a single example into the chat-template string."""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": example["source_text"]},
         {"role": "assistant", "content": example["target_text"]},
     ]
-    # apply_chat_template with tokenize=False returns the raw string
     text = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=False
     )
@@ -151,9 +145,6 @@ def main():
         args.gradient_checkpointing = False
 
     if HAS_CUDA and "LOCAL_RANK" not in os.environ and torch.cuda.device_count() > 1:
-        # Restrict to GPU 0 only when not launched via accelerate.
-        # Prevents Trainer's DataParallel from scattering inputs to GPU:1
-        # while 4-bit model weights live on GPU:0 → illegal memory access.
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"
         print("⚠ Multi-GPU detected without accelerate. Restricting to GPU 0 to prevent DataParallel crash.")
 
@@ -172,7 +163,7 @@ def main():
         config=vars(args),
         tags=["sft", "qlora", model_short],
     )
-    os.environ["WANDB_PROJECT"] = args.wandb_project  # for HF Trainer integration
+    os.environ["WANDB_PROJECT"] = args.wandb_project
 
     device_name = torch.cuda.get_device_name(0) if HAS_CUDA else "CPU"
     num_devices = torch.cuda.device_count() if HAS_CUDA else 1
@@ -193,7 +184,7 @@ def main():
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "right"  # required for SFT training
+    tokenizer.padding_side = "right"
 
     # ── 2. Load dataset ──────────────────────
     data_files = {
@@ -203,7 +194,6 @@ def main():
     }
     dataset = load_dataset("json", data_files=data_files)
 
-    # ── 2b. Subset for testing if requested ──────────
     if args.test_samples > 0:
         print(f"\n[TEST MODE] Subsetting datasets to {args.test_samples} samples...")
         for split in dataset.keys():
@@ -212,7 +202,6 @@ def main():
 
     print(f"Dataset loaded: {dataset}")
 
-    # Format into chat template strings
     dataset = dataset.map(
         lambda ex: format_chat(ex, tokenizer),
         remove_columns=dataset["train"].column_names,
@@ -226,8 +215,12 @@ def main():
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,  # hardcode float16, no condition
-            bnb_4bit_use_double_quant=True,  # nested quantization saves ~0.4 bits/param
+            # FIX: fp32 compute dtype — prevents bf16 tensors from entering the
+            # fp16 GradScaler which only handles fp16, causing the NotImplementedError.
+            # The VRAM cost is negligible: only the dequantized matmul intermediate
+            # tensors are affected; the stored weights remain 4-bit.
+            bnb_4bit_compute_dtype=torch.float32,
+            bnb_4bit_use_double_quant=True,
         )
 
     # ── 4. Load model ────────────────────────
@@ -241,20 +234,19 @@ def main():
         args.model_name,
         quantization_config=bnb_config,
         device_map=device_map,
-        torch_dtype=torch.float16 if HAS_CUDA else torch.float32,  # FIX 2: use torch_dtype, not dtype
+        # FIX: load as fp32 so no bf16 weights bleed into the gradient pipeline.
+        # The 4-bit quantized base weights are stored as NF4 regardless of this flag;
+        # only the non-quantized layers (norms, embeddings) and LoRA adapters are
+        # affected — keeping them fp32 is consistent and safe on T4.
+        torch_dtype=torch.float32,
         trust_remote_code=True,
-        attn_implementation="eager",  # "flash_attention_2" if Ampere+, T4 uses eager
+        attn_implementation="eager",
     )
 
-    # FIX 3: Always set is_model_parallel=True on multi-GPU to prevent HF Trainer from
-    # wrapping a 4-bit PEFT model in DataParallel, which crashes (device mismatch +
-    # bitsandbytes does not support DataParallel replication).
-    # This must be set unconditionally whenever device_count > 1, not just when
-    # LOCAL_RANK is absent — the original guard was too narrow.
     if HAS_CUDA and torch.cuda.device_count() > 1:
         model.is_model_parallel = True
 
-    model.config.use_cache = False  # incompatible with gradient checkpointing
+    model.config.use_cache = False
 
     if args.use_4bit:
         model = prepare_model_for_kbit_training(
@@ -262,8 +254,6 @@ def main():
         )
 
     # ── 5. LoRA config ───────────────────────
-    # Target all linear layers for maximum expressivity
-    # Qwen3 uses: q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
@@ -274,6 +264,11 @@ def main():
         ],
         bias="none",
         task_type=TaskType.CAUSAL_LM,
+        # FIX: explicitly pin LoRA adapter weights to fp32.
+        # Without this, PEFT may inherit the dtype from the surrounding model
+        # context (which bitsandbytes can set to bf16 internally), producing
+        # bf16 adapter tensors that the fp16 GradScaler cannot unscale.
+        lora_dtype=torch.float32,
     )
 
     # ── 6. Training arguments ────────────────
@@ -302,8 +297,8 @@ def main():
         greater_is_better=False,
         max_length=args.max_length,
         dataset_text_field="text",
-        packing=True,         # pack multiple short examples into one sequence for efficiency
-        packing_strategy="wrapped", # Prevents `padding_free=True` which flattens the batch and OOMs eager attention
+        packing=True,
+        packing_strategy="wrapped",
         seed=args.seed,
         report_to="wandb",
         optim="paged_adamw_8bit" if HAS_CUDA and args.use_4bit else "adamw_torch",
@@ -323,7 +318,22 @@ def main():
         processing_class=tokenizer,
     )
 
-    # Print trainable parameters
+    # FIX: Belt-and-suspenders guard — after PEFT wrapping and SFTTrainer init,
+    # cast any remaining bf16 trainable params to fp32 before the first optimizer
+    # step. paged_adamw_8bit on some bitsandbytes builds re-casts adapter weights
+    # to bf16 during optimizer state init; this ensures the GradScaler only ever
+    # sees fp32 or fp16 tensors, never bf16.
+    if HAS_CUDA and args.fp16:
+        bf16_params = []
+        for name, param in trainer.model.named_parameters():
+            if param.requires_grad and param.dtype == torch.bfloat16:
+                param.data = param.data.to(torch.float32)
+                bf16_params.append(name)
+        if bf16_params:
+            print(f"⚠ Recast {len(bf16_params)} bf16 trainable param(s) → fp32: {bf16_params[:5]}{'...' if len(bf16_params) > 5 else ''}")
+        else:
+            print("✓ All trainable params are fp32 — no bf16 recasting needed.")
+
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_pct = 100 * trainable_params / total_params
@@ -341,7 +351,6 @@ def main():
     print(f"\n✅ Training complete! Metrics: {train_result.metrics}")
 
     # ── 9. Save ──────────────────────────────
-    # Save the LoRA adapter (small, ~50-200MB)
     adapter_dir = os.path.join(args.output_dir, "final_adapter")
     trainer.save_model(adapter_dir)
     tokenizer.save_pretrained(adapter_dir)
@@ -352,10 +361,8 @@ def main():
     eval_metrics = trainer.evaluate()
     print(f"Eval metrics: {eval_metrics}")
 
-    # Log final metrics to W&B
     wandb.log({"final/" + k: v for k, v in eval_metrics.items()})
 
-    # Save metrics locally
     metrics_path = os.path.join(args.output_dir, "train_metrics.json")
     with open(metrics_path, "w") as f:
         json.dump({**train_result.metrics, **eval_metrics}, f, indent=2)
