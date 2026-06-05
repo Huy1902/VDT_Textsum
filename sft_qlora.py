@@ -264,11 +264,6 @@ def main():
         ],
         bias="none",
         task_type=TaskType.CAUSAL_LM,
-        # FIX: explicitly pin LoRA adapter weights to fp32.
-        # Without this, PEFT may inherit the dtype from the surrounding model
-        # context (which bitsandbytes can set to bf16 internally), producing
-        # bf16 adapter tensors that the fp16 GradScaler cannot unscale.
-        lora_dtype=torch.float32,
     )
 
     # ── 6. Training arguments ────────────────
