@@ -214,14 +214,25 @@ def main():
         )
 
     # ── 4. Load model ────────────────────────
+    if HAS_CUDA:
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        device_map = {"": local_rank}
+    else:
+        device_map = "cpu"
+
     model = AutoModelForCausalLM.from_pretrained(
         args.model_name,
         quantization_config=bnb_config,
-        device_map="auto" if HAS_CUDA else "cpu",
+        device_map=device_map,
         dtype=torch.float16 if HAS_CUDA else torch.float32,
         trust_remote_code=True,
         attn_implementation="eager",  # "flash_attention_2" if Ampere+, T4 uses eager
     )
+    
+    # HF Trainer automatically wraps models in DataParallel if torch.cuda.device_count() > 1
+    # DataParallel crashes with 4-bit models. We force is_model_parallel to bypass this.
+    if HAS_CUDA and "LOCAL_RANK" not in os.environ and torch.cuda.device_count() > 1:
+        model.is_model_parallel = True
     model.config.use_cache = False  # incompatible with gradient checkpointing
 
     if args.use_4bit:
