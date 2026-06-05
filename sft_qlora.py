@@ -216,10 +216,12 @@ def main():
     # ── 3. Quantization config ───────────────
     bnb_config = None
     if args.use_4bit:
+        # T4 GPUs often crash with CUBLAS_STATUS_EXECUTION_FAILED when compute_dtype is float16
+        compute_dtype = torch.float16 if torch.cuda.is_bf16_supported() else torch.float32
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_compute_dtype=compute_dtype,
             bnb_4bit_use_double_quant=True,  # nested quantization saves ~0.4 bits/param
         )
 
