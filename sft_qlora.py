@@ -39,6 +39,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
+    TrainerCallback,
     TrainingArguments,
 )
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
@@ -89,6 +90,8 @@ def parse_args():
     p.add_argument("--eval_steps", type=int, default=250)
     p.add_argument("--save_steps", type=int, default=500)
     p.add_argument("--save_total_limit", type=int, default=3)
+    p.add_argument("--eval_save_every_n_epochs", type=int, default=2,
+                    help="Run eval and save checkpoint every N epochs (also always on the last epoch).")
     p.add_argument("--bf16", action="store_true", default=False,
                     help="Use bf16 mixed precision (not supported on T4, use fp16 instead)")
     p.add_argument("--fp16", action="store_true", default=True,
@@ -127,6 +130,31 @@ def format_chat(example, tokenizer):
         messages, tokenize=False, add_generation_prompt=False
     )
     return {"text": text}
+
+
+# ──────────────────────────────────────────────
+# Callback: eval & save every N epochs
+# ──────────────────────────────────────────────
+class EveryNEpochCallback(TrainerCallback):
+    """Override the default per-epoch eval/save to trigger every N epochs.
+
+    The base Trainer with eval_strategy="epoch" evaluates after *every* epoch.
+    This callback suppresses eval/save on intermediate epochs and only allows
+    them every ``n`` epochs **and** on the final epoch (so load_best_model_at_end
+    always has at least one checkpoint to compare).
+    """
+
+    def __init__(self, n: int = 2, total_epochs: int = 3):
+        self.n = n
+        self.total_epochs = total_epochs
+
+    def on_epoch_end(self, args, state, control, **kwargs):
+        epoch = int(round(state.epoch))
+        is_last_epoch = epoch >= self.total_epochs
+        if epoch % self.n != 0 and not is_last_epoch:
+            control.should_evaluate = False
+            control.should_save = False
+        return control
 
 
 # ──────────────────────────────────────────────
@@ -284,6 +312,7 @@ def main():
         bf16=args.bf16,
         gradient_checkpointing=args.gradient_checkpointing,
         gradient_checkpointing_kwargs={"use_reentrant": False},
+        logging_strategy="steps",
         logging_steps=args.logging_steps,
         eval_strategy="epoch",
         save_strategy="epoch",
@@ -312,6 +341,10 @@ def main():
         eval_dataset=dataset["validation"],
         peft_config=lora_config,
         processing_class=tokenizer,
+        callbacks=[EveryNEpochCallback(
+            n=args.eval_save_every_n_epochs,
+            total_epochs=args.num_train_epochs,
+        )],
     )
 
     # FIX: Belt-and-suspenders guard — after PEFT wrapping and SFTTrainer init,
