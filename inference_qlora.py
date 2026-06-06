@@ -28,7 +28,8 @@ def load_model(base_model: str, adapter_path: str, use_4bit: bool = True):
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
+            # Use float32 to prevent T4 CUBLAS_STATUS_EXECUTION_FAILED during inference
+            bnb_4bit_compute_dtype=torch.float32,
             bnb_4bit_use_double_quant=True,
         )
 
@@ -38,7 +39,7 @@ def load_model(base_model: str, adapter_path: str, use_4bit: bool = True):
         base_model,
         quantization_config=bnb_config,
         device_map="auto",
-        dtype=torch.float16,
+        torch_dtype=torch.float32,
         trust_remote_code=True,
     )
     model = PeftModel.from_pretrained(model, adapter_path)

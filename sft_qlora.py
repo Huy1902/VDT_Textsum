@@ -154,15 +154,19 @@ def main():
         args.bf16 = False
         args.fp16 = True
 
+    # ── Determine main process (for multi-GPU W&B gating) ──
+    is_main_process = int(os.environ.get("LOCAL_RANK", 0)) == 0
+
     # ── 0. Initialize W&B ─────────────────────
     model_short = args.model_name.split("/")[-1]
     run_name = args.wandb_run_name or f"sft-{model_short}-r{args.lora_r}-lr{args.learning_rate}"
-    wandb.init(
-        project=args.wandb_project,
-        name=run_name,
-        config=vars(args),
-        tags=["sft", "qlora", model_short],
-    )
+    if is_main_process:
+        wandb.init(
+            project=args.wandb_project,
+            name=run_name,
+            config=vars(args),
+            tags=["sft", "qlora", model_short],
+        )
     os.environ["WANDB_PROJECT"] = args.wandb_project
 
     device_name = torch.cuda.get_device_name(0) if HAS_CUDA else "CPU"
@@ -215,11 +219,10 @@ def main():
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            # FIX: fp32 compute dtype — prevents bf16 tensors from entering the
-            # fp16 GradScaler which only handles fp16, causing the NotImplementedError.
-            # The VRAM cost is negligible: only the dequantized matmul intermediate
-            # tensors are affected; the stored weights remain 4-bit.
-            bnb_4bit_compute_dtype=torch.float32,
+            # Use fp16 compute dtype — T4 has 65 TFLOPS fp16 vs 8.1 TFLOPS fp32.
+            # The bf16→fp32 recasting guard below (after trainer init) prevents
+            # any bf16 tensors from reaching the fp16 GradScaler.
+            bnb_4bit_compute_dtype=torch.float16,
             bnb_4bit_use_double_quant=True,
         )
 
@@ -282,10 +285,8 @@ def main():
         gradient_checkpointing=args.gradient_checkpointing,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         logging_steps=args.logging_steps,
-        eval_strategy="steps",
-        eval_steps=args.eval_steps,
-        save_strategy="steps",
-        save_steps=args.save_steps,
+        eval_strategy="epoch",
+        save_strategy="epoch",
         save_total_limit=args.save_total_limit,
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
@@ -298,7 +299,7 @@ def main():
         report_to="wandb",
         optim="paged_adamw_8bit" if HAS_CUDA and args.use_4bit else "adamw_torch",
         max_grad_norm=0.3,
-        dataloader_num_workers=4,
+        dataloader_num_workers=2,
         dataloader_pin_memory=True,
         remove_unused_columns=True,
     )
@@ -334,11 +335,12 @@ def main():
     trainable_pct = 100 * trainable_params / total_params
     print(f"\n🔧 Trainable params: {trainable_params:,} / {total_params:,} "
           f"({trainable_pct:.2f}%)\n")
-    wandb.config.update({
-        "trainable_params": trainable_params,
-        "total_params": total_params,
-        "trainable_pct": round(trainable_pct, 2),
-    })
+    if is_main_process:
+        wandb.config.update({
+            "trainable_params": trainable_params,
+            "total_params": total_params,
+            "trainable_pct": round(trainable_pct, 2),
+        })
 
     # ── 8. Train ─────────────────────────────
     print("🚀 Starting training...")
@@ -356,14 +358,16 @@ def main():
     eval_metrics = trainer.evaluate()
     print(f"Eval metrics: {eval_metrics}")
 
-    wandb.log({"final/" + k: v for k, v in eval_metrics.items()})
+    if is_main_process:
+        wandb.log({"final/" + k: v for k, v in eval_metrics.items()})
 
     metrics_path = os.path.join(args.output_dir, "train_metrics.json")
     with open(metrics_path, "w") as f:
         json.dump({**train_result.metrics, **eval_metrics}, f, indent=2)
     print(f"📝 Metrics saved to {metrics_path}")
 
-    wandb.finish()
+    if is_main_process:
+        wandb.finish()
 
 
 if __name__ == "__main__":

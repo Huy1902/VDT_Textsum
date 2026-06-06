@@ -101,6 +101,7 @@ def load_model_and_tokenizer(args):
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
+            # Use fp16 compute dtype — T4 has 65 TFLOPS fp16 vs 8.1 TFLOPS fp32.
             bnb_4bit_compute_dtype=torch.float16,
             bnb_4bit_use_double_quant=True,
         )
@@ -117,7 +118,7 @@ def load_model_and_tokenizer(args):
         args.model_name,
         quantization_config=bnb_config,
         device_map="auto" if HAS_CUDA else "cpu",
-        dtype=torch.float16 if HAS_CUDA else torch.float32,
+        torch_dtype=torch.float32 if HAS_CUDA else torch.float32,
         trust_remote_code=True,
         attn_implementation="eager",
     )
