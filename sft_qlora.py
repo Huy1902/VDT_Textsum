@@ -331,6 +331,7 @@ def main():
         dataloader_num_workers=2,
         dataloader_pin_memory=True,
         remove_unused_columns=True,
+        ddp_find_unused_parameters=False,
     )
 
     # ── 7. Initialize SFTTrainer ─────────────

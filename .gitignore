@@ -1,9 +1,5 @@
 .env
-raw_data/
-vietnews-master/
-ViMs-Dataset-master/
-vlsp/
-wikilingua/
+dataset/
 ref/
 data_splits/
 checkpoints/
