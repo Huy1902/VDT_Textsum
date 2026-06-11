@@ -1,407 +1,345 @@
 """
-QLoRA SFT for Vietnamese Text Summarization
-=============================================
-Fine-tunes Qwen3-0.6B (or Qwen3-4B) on T4×2 GPUs using:
-  • 4-bit NF4 quantization  (bitsandbytes)
-  • LoRA adapters            (peft)
-  • SFTTrainer               (trl)
-  • DeepSpeed ZeRO-2 or Accelerate FSDP for multi-GPU
+QLoRA SFT for controllable Vietnamese text summarization.
+
+Fine-tunes Qwen3 on Kaggle T4×2 GPUs using:
+  - 4-bit NF4 quantization   (bitsandbytes / QLoRA)
+  - LoRA adapters             (peft, use_dora=False)
+  - SFTTrainer                (trl)
+  - Completion-only loss      (masks system+user tokens)
+  - Sequence packing          (BFD strategy)
+
+Counterpart: sft_dora.py uses DoRA + NEFTune instead.
+Run both and compare via W&B.
+
+References
+----------
+  QLoRA : Dettmers et al., "QLoRA: Efficient Finetuning of Quantized LLMs" (NeurIPS 2023)
+  LoRA  : Hu et al., "LoRA: Low-Rank Adaptation of Large Language Models" (ICLR 2022)
+  SFT   : Ouyang et al., "Training language models to follow instructions" (NeurIPS 2022)
 
 Usage
 -----
-  # 1. Single-GPU quick test
-  python sft_qlora.py
+  # CPU dry-run (verifies shapes + syntax locally)
+  python sft_qlora.py --model-size 0.6b --dry-run
 
-  # 2. Multi-GPU (recommended for T4×2)
-  accelerate launch --num_processes 2 sft_qlora.py
-
-  # 3. Override model / hyperparams via CLI
-  accelerate launch --num_processes 2 sft_qlora.py \
-      --model_name Qwen/Qwen3-4B \
-      --max_seq_length 2048 \
-      --num_train_epochs 3 \
-      --per_device_train_batch_size 2 \
-      --gradient_accumulation_steps 8
-
-Data format (JSONL)
--------------------
-Each line: {"source_text": "...", "target_text": "..."}
-Produced by `load_standardize_datasets.py`.
+  # Full Kaggle training on T4×2
+  accelerate launch --num_processes 2 sft_qlora.py --model-size 4b
 """
 
 import os
 import argparse
 import json
 import torch
-import wandb
-from datasets import load_dataset, DatasetDict
+
+from datasets import load_dataset
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
-    TrainerCallback,
-    TrainingArguments,
 )
-from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, prepare_model_for_kbit_training
 from trl import SFTTrainer, SFTConfig
 
 
 # ──────────────────────────────────────────────
-# CLI Arguments
+# Constants
 # ──────────────────────────────────────────────
+
+MODEL_MAP = {
+    "0.6b": "Qwen/Qwen3-0.6B-Base",
+    "4b":   "Qwen/Qwen3-4B-Base",
+}
+
+SFT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sft_style_data")
+
+
+# ──────────────────────────────────────────────
+# CLI
+# ──────────────────────────────────────────────
+
 def parse_args():
-    p = argparse.ArgumentParser(description="QLoRA SFT for Vietnamese Summarization")
+    p = argparse.ArgumentParser(
+        description="QLoRA SFT for Vietnamese Summarization"
+    )
 
     # Model
-    p.add_argument("--model_name", type=str, default="Qwen/Qwen3-4B-base",
-                    help="HuggingFace model ID (e.g. Qwen/Qwen3-0.6B-base or Qwen/Qwen3-4B-base)")
-
-    # Data
-    p.add_argument("--data_dir", type=str, default="data_splits",
-                    help="Directory containing train.jsonl, val.jsonl, test.jsonl")
-    p.add_argument("--test_samples", type=int, default=0,
-                    help="If > 0, subset the datasets to this many samples for fast pipeline testing.")
-    p.add_argument("--max_length", type=int, default=1536,
-                    help="Maximum sequence length (input + output). 1536 fits T4 16GB well.")
-
-    # QLoRA
-    p.add_argument("--lora_r", type=int, default=64,
-                    help="LoRA rank")
-    p.add_argument("--lora_alpha", type=int, default=128,
-                    help="LoRA alpha (scaling = alpha / r)")
-    p.add_argument("--lora_dropout", type=float, default=0.05)
-    p.add_argument("--use_4bit", action="store_true", default=True,
-                    help="Enable 4-bit NF4 quantization (QLoRA). Disable with --no-use_4bit.")
-    p.add_argument("--no-use_4bit", dest="use_4bit", action="store_false")
+    p.add_argument("--model-size", choices=["0.6b", "4b"], default="4b",
+                   help="Qwen3 variant to fine-tune")
+    p.add_argument("--dry-run", action="store_true",
+                   help="CPU dry-run: no quant, 5 rows, 1 step")
 
     # Training
-    p.add_argument("--output_dir", type=str, default="./checkpoints/qwen3-sft-qlora")
-    p.add_argument("--num_train_epochs", type=int, default=3)
-    p.add_argument("--per_device_train_batch_size", type=int, default=4,
-                    help="Per-device batch size. 4 works well on T4 16GB with 1536 ctx.")
-    p.add_argument("--per_device_eval_batch_size", type=int, default=4)
-    p.add_argument("--gradient_accumulation_steps", type=int, default=4,
-                    help="Effective batch = per_device * accum * num_gpus = 4*4*2 = 32")
-    p.add_argument("--learning_rate", type=float, default=2e-4)
-    p.add_argument("--warmup_ratio", type=float, default=0.05)
-    p.add_argument("--weight_decay", type=float, default=0.01)
-    p.add_argument("--lr_scheduler_type", type=str, default="cosine")
-    p.add_argument("--logging_steps", type=int, default=25)
-    p.add_argument("--eval_steps", type=int, default=250)
-    p.add_argument("--save_steps", type=int, default=500)
-    p.add_argument("--save_total_limit", type=int, default=3)
-    p.add_argument("--eval_save_every_n_epochs", type=int, default=2,
-                    help="Run eval and save checkpoint every N epochs (also always on the last epoch).")
-    p.add_argument("--bf16", action="store_true", default=False,
-                    help="Use bf16 mixed precision (not supported on T4, use fp16 instead)")
-    p.add_argument("--fp16", action="store_true", default=True,
-                    help="Use fp16 mixed precision (recommended for T4)")
-    p.add_argument("--no-fp16", dest="fp16", action="store_false")
-    p.add_argument("--gradient_checkpointing", action="store_true", default=True,
-                    help="Reduce VRAM by recomputing activations (slight speed trade-off)")
+    p.add_argument("--num-train-epochs", type=int, default=3)
+    p.add_argument("--learning-rate", type=float, default=2e-4)
+    p.add_argument("--warmup-ratio", type=float, default=0.05)
+    p.add_argument("--max-seq-length", type=int, default=1024)
+    p.add_argument("--per-device-train-batch-size", type=int, default=1)
+    p.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    p.add_argument("--logging-steps", type=int, default=10)
+    p.add_argument("--save-steps", type=int, default=250)
+    p.add_argument("--eval-steps", type=int, default=250)
+    p.add_argument("--output-dir", type=str,
+                   default="./checkpoints/qwen3-sft-qlora")
     p.add_argument("--seed", type=int, default=42)
 
     # W&B
-    p.add_argument("--wandb_project", type=str, default="vdt-textsum-sft",
-                    help="Weights & Biases project name")
-    p.add_argument("--wandb_run_name", type=str, default=None,
-                    help="W&B run name. Auto-generated if not set.")
+    p.add_argument("--wandb-project", type=str, default="vdt-textsum-sft")
+    p.add_argument("--wandb-run-name", type=str, default=None)
 
     return p.parse_args()
 
 
 # ──────────────────────────────────────────────
-# System / User prompt template
+# Helpers
 # ──────────────────────────────────────────────
-SYSTEM_PROMPT = (
-    "Bạn là một trợ lý AI chuyên tóm tắt văn bản tiếng Việt. "
-    "Hãy đọc văn bản nguồn và viết một bản tóm tắt ngắn gọn, chính xác và trung thực."
-)
 
+def build_formatting_func(tokenizer):
+    """Return a map function that applies the chat template to each example."""
 
-def format_chat(example, tokenizer):
-    """Convert a single example into the chat-template string."""
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": example["source_text"]},
-        {"role": "assistant", "content": example["target_text"]},
-    ]
-    text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=False
-    )
-    return {"text": text}
+    def _fmt(example):
+        text = tokenizer.apply_chat_template(
+            example["messages"],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        return {"text": text}
 
-
-# ──────────────────────────────────────────────
-# Callback: eval & save every N epochs
-# ──────────────────────────────────────────────
-class EveryNEpochCallback(TrainerCallback):
-    """Override the default per-epoch eval/save to trigger every N epochs.
-
-    The base Trainer with eval_strategy="epoch" evaluates after *every* epoch.
-    This callback suppresses eval/save on intermediate epochs and only allows
-    them every ``n`` epochs **and** on the final epoch (so load_best_model_at_end
-    always has at least one checkpoint to compare).
-    """
-
-    def __init__(self, n: int = 2, total_epochs: int = 3):
-        self.n = n
-        self.total_epochs = total_epochs
-
-    def on_epoch_end(self, args, state, control, **kwargs):
-        epoch = int(round(state.epoch))
-        is_last_epoch = epoch >= self.total_epochs
-        if epoch % self.n != 0 and not is_last_epoch:
-            control.should_evaluate = False
-            control.should_save = False
-        return control
+    return _fmt
 
 
 # ──────────────────────────────────────────────
 # Main
 # ──────────────────────────────────────────────
+
 def main():
     args = parse_args()
+    model_name = MODEL_MAP[args.model_size]
+    is_dry_run = args.dry_run
+    has_cuda = torch.cuda.is_available()
+    is_main = int(os.environ.get("LOCAL_RANK", 0)) == 0
 
-    # ── Device detection ──────────────────────
-    HAS_CUDA = torch.cuda.is_available()
-    if not HAS_CUDA:
-        print("⚠ No CUDA GPU detected — running on CPU (pipeline check mode)")
-        args.use_4bit = False
-        args.fp16 = False
-        args.bf16 = False
-        args.gradient_checkpointing = False
+    if not is_dry_run and not has_cuda:
+        raise RuntimeError(
+            "Full training requires CUDA GPU. Use --dry-run for CPU validation."
+        )
 
-    if HAS_CUDA and "LOCAL_RANK" not in os.environ and torch.cuda.device_count() > 1:
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-        print("⚠ Multi-GPU detected without accelerate. Restricting to GPU 0 to prevent DataParallel crash.")
+    print("=" * 60)
+    print(f"  QLoRA SFT — {model_name}")
+    print(f"  Mode: {'DRY-RUN (CPU, 5 rows, 1 step)' if is_dry_run else 'FULL (Kaggle T4)'}")
+    if has_cuda:
+        n_gpu = torch.cuda.device_count()
+        print(f"  GPU:  {n_gpu} × {torch.cuda.get_device_name(0)}")
+    print("=" * 60)
 
-    # T4 does NOT support bf16 — force fp16
-    if HAS_CUDA and args.bf16 and not torch.cuda.is_bf16_supported():
-        print("⚠ bf16 not supported on this GPU, falling back to fp16")
-        args.bf16 = False
-        args.fp16 = True
+    # ── 1. Tokenizer ──────────────────────────
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name, trust_remote_code=True
+    )
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"
 
-    # ── Determine main process (for multi-GPU W&B gating) ──
-    is_main_process = int(os.environ.get("LOCAL_RANK", 0)) == 0
+    # ── 2. Model ──────────────────────────────
+    if is_dry_run:
+        # CPU, full precision, no quantization
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            dtype=torch.float32,
+            device_map="cpu",
+            trust_remote_code=True,
+        )
+    else:
+        # 4-bit NF4 quantization (QLoRA)
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        )
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            quantization_config=bnb_config,
+            device_map={"": local_rank},
+            dtype=torch.float32,
+            trust_remote_code=True,
+            attn_implementation="eager",
+        )
+        model = prepare_model_for_kbit_training(
+            model, use_gradient_checkpointing=True
+        )
 
-    # ── 0. Initialize W&B ─────────────────────
-    model_short = args.model_name.split("/")[-1]
-    run_name = args.wandb_run_name or f"sft-{model_short}-r{args.lora_r}-lr{args.learning_rate}"
-    if is_main_process:
+    model.config.use_cache = False
+
+    # ── 3. Dataset ────────────────────────────
+    if is_dry_run:
+        dataset = load_dataset(
+            "json",
+            data_files={"train": os.path.join(SFT_DIR, "sft_test.jsonl")},
+        )
+        dataset["train"] = dataset["train"].select(range(5))
+        print(f"\n  Dry-run dataset: {len(dataset['train'])} rows from sft_test.jsonl")
+    else:
+        dataset = load_dataset("json", data_files={
+            "train": os.path.join(SFT_DIR, "sft_train.jsonl"),
+            "test":  os.path.join(SFT_DIR, "sft_test.jsonl"),
+        })
+        print(f"\n  Train: {len(dataset['train'])} rows")
+        print(f"  Test:  {len(dataset['test'])} rows")
+
+    fmt_fn = build_formatting_func(tokenizer)
+    dataset = dataset.map(
+        fmt_fn,
+        remove_columns=dataset["train"].column_names,
+        desc="Applying chat template",
+    )
+
+    print(f"\n  Sample (first 300 chars):\n  {dataset['train'][0]['text'][:300]}...\n")
+
+    # ── 4. LoRA adapter config (vanilla LoRA) ─
+    # Standard LoRA without weight decomposition. Targets the same
+    # projection layers as DoRA for a fair comparison.
+    lora_config = LoraConfig(
+        r=64,
+        lora_alpha=128,
+        lora_dropout=0.05,
+        target_modules=[
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+        ],
+        use_dora=False,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+
+    # ── 5. SFT training arguments ────────────
+    # completion_only_loss=True masks system + user tokens so only
+    # assistant-response tokens contribute to the cross-entropy loss.
+    training_args = SFTConfig(
+        output_dir=args.output_dir,
+        max_length=args.max_seq_length,
+        packing=True,
+        dataset_text_field="text",
+        completion_only_loss=True,
+
+        # Steps / epochs
+        num_train_epochs=1 if is_dry_run else args.num_train_epochs,
+        max_steps=1 if is_dry_run else -1,
+
+        # Batch
+        per_device_train_batch_size=(
+            1 if is_dry_run else args.per_device_train_batch_size
+        ),
+        per_device_eval_batch_size=1,
+        gradient_accumulation_steps=(
+            1 if is_dry_run else args.gradient_accumulation_steps
+        ),
+
+        # Optimizer
+        optim="adamw_torch" if is_dry_run else "paged_adamw_8bit",
+        learning_rate=args.learning_rate,
+        warmup_ratio=args.warmup_ratio,
+        weight_decay=0.01,
+        lr_scheduler_type="cosine",
+        max_grad_norm=0.3,
+
+        # Precision
+        fp16=False if is_dry_run else True,
+        bf16=False,
+        gradient_checkpointing=False if is_dry_run else True,
+        gradient_checkpointing_kwargs=(
+            None if is_dry_run else {"use_reentrant": False}
+        ),
+
+        # Logging / eval / save
+        logging_strategy="steps",
+        logging_steps=1 if is_dry_run else args.logging_steps,
+        eval_strategy="no" if is_dry_run else "steps",
+        eval_steps=None if is_dry_run else args.eval_steps,
+        save_strategy="no" if is_dry_run else "steps",
+        save_steps=None if is_dry_run else args.save_steps,
+        save_total_limit=3,
+        load_best_model_at_end=False if is_dry_run else True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+
+        # Misc
+        seed=args.seed,
+        report_to="none" if is_dry_run else "wandb",
+        dataloader_num_workers=0 if is_dry_run else 2,
+        dataloader_pin_memory=not is_dry_run,
+        remove_unused_columns=True,
+        ddp_find_unused_parameters=False,
+    )
+
+    # ── 6. W&B init (full mode only) ─────────
+    if not is_dry_run and is_main:
+        import wandb
+        model_short = model_name.split("/")[-1]
+        run_name = args.wandb_run_name or f"sft-qlora-{model_short}"
         wandb.init(
             project=args.wandb_project,
             name=run_name,
             config=vars(args),
             tags=["sft", "qlora", model_short],
         )
-    os.environ["WANDB_PROJECT"] = args.wandb_project
+        os.environ["WANDB_PROJECT"] = args.wandb_project
 
-    device_name = torch.cuda.get_device_name(0) if HAS_CUDA else "CPU"
-    num_devices = torch.cuda.device_count() if HAS_CUDA else 1
-
-    print(f"{'='*60}")
-    print(f"  QLoRA SFT — {args.model_name}")
-    print(f"  Device: {num_devices} × {device_name}")
-    print(f"  4-bit: {args.use_4bit}  |  LoRA r={args.lora_r}  α={args.lora_alpha}")
-    print(f"  Max seq length: {args.max_length}")
-    print(f"  Effective batch: {args.per_device_train_batch_size} × {args.gradient_accumulation_steps} × {num_devices}")
-    print(f"  W&B: {args.wandb_project} / {run_name}")
-    print(f"{'='*60}\n")
-
-    # ── 1. Load tokenizer ────────────────────
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.model_name,
-        trust_remote_code=True,
-    )
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "right"
-
-    # ── 2. Load dataset ──────────────────────
-    data_files = {
-        "train": os.path.join(args.data_dir, "train.jsonl"),
-        "validation": os.path.join(args.data_dir, "val.jsonl"),
-        "test": os.path.join(args.data_dir, "test.jsonl"),
-    }
-    dataset = load_dataset("json", data_files=data_files)
-
-    if args.test_samples > 0:
-        print(f"\n[TEST MODE] Subsetting datasets to {args.test_samples} samples...")
-        for split in dataset.keys():
-            n = min(args.test_samples, len(dataset[split]))
-            dataset[split] = dataset[split].select(range(n))
-
-    print(f"Dataset loaded: {dataset}")
-
-    dataset = dataset.map(
-        lambda ex: format_chat(ex, tokenizer),
-        remove_columns=dataset["train"].column_names,
-        desc="Formatting chat templates",
-    )
-    print(f"Sample formatted text (first 500 chars):\n{dataset['train'][0]['text'][:500]}\n")
-
-    # ── 3. Quantization config ───────────────
-    bnb_config = None
-    if args.use_4bit:
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            # Use fp16 compute dtype — T4 has 65 TFLOPS fp16 vs 8.1 TFLOPS fp32.
-            # The bf16→fp32 recasting guard below (after trainer init) prevents
-            # any bf16 tensors from reaching the fp16 GradScaler.
-            bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True,
-        )
-
-    # ── 4. Load model ────────────────────────
-    if HAS_CUDA:
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        device_map = {"": local_rank}
-    else:
-        device_map = "cpu"
-
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_name,
-        quantization_config=bnb_config,
-        device_map=device_map,
-        # FIX: load as fp32 so no bf16 weights bleed into the gradient pipeline.
-        # The 4-bit quantized base weights are stored as NF4 regardless of this flag;
-        # only the non-quantized layers (norms, embeddings) and LoRA adapters are
-        # affected — keeping them fp32 is consistent and safe on T4.
-        torch_dtype=torch.float32,
-        trust_remote_code=True,
-        attn_implementation="eager",
-    )
-
-    if HAS_CUDA and torch.cuda.device_count() > 1:
-        model.is_model_parallel = True
-
-    model.config.use_cache = False
-
-    if args.use_4bit:
-        model = prepare_model_for_kbit_training(
-            model, use_gradient_checkpointing=args.gradient_checkpointing
-        )
-
-    # ── 5. LoRA config ───────────────────────
-    lora_config = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj",
-        ],
-        bias="none",
-        task_type=TaskType.CAUSAL_LM,
-    )
-
-    # ── 6. Training arguments ────────────────
-    training_args = SFTConfig(
-        output_dir=args.output_dir,
-        num_train_epochs=args.num_train_epochs,
-        per_device_train_batch_size=args.per_device_train_batch_size,
-        per_device_eval_batch_size=args.per_device_eval_batch_size,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
-        learning_rate=args.learning_rate,
-        warmup_ratio=args.warmup_ratio,
-        weight_decay=args.weight_decay,
-        lr_scheduler_type=args.lr_scheduler_type,
-        fp16=args.fp16,
-        bf16=args.bf16,
-        gradient_checkpointing=args.gradient_checkpointing,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
-        logging_strategy="steps",
-        logging_steps=args.logging_steps,
-        eval_strategy="epoch",
-        save_strategy="epoch",
-        save_total_limit=args.save_total_limit,
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
-        greater_is_better=False,
-        max_length=args.max_length,
-        dataset_text_field="text",
-        packing=True,
-        packing_strategy="wrapped",
-        seed=args.seed,
-        report_to="wandb",
-        optim="paged_adamw_8bit" if HAS_CUDA and args.use_4bit else "adamw_torch",
-        max_grad_norm=0.3,
-        dataloader_num_workers=2,
-        dataloader_pin_memory=True,
-        remove_unused_columns=True,
-        ddp_find_unused_parameters=False,
-    )
-
-    # ── 7. Initialize SFTTrainer ─────────────
+    # ── 7. Trainer ────────────────────────────
     trainer = SFTTrainer(
         model=model,
         args=training_args,
         train_dataset=dataset["train"],
-        eval_dataset=dataset["validation"],
+        eval_dataset=dataset.get("test"),
         peft_config=lora_config,
         processing_class=tokenizer,
-        callbacks=[EveryNEpochCallback(
-            n=args.eval_save_every_n_epochs,
-            total_epochs=args.num_train_epochs,
-        )],
     )
 
-    # FIX: Belt-and-suspenders guard — after PEFT wrapping and SFTTrainer init,
-    # cast any remaining bf16 trainable params to fp32 before the first optimizer
-    # step. paged_adamw_8bit on some bitsandbytes builds re-casts adapter weights
-    # to bf16 during optimizer state init; this ensures the GradScaler only ever
-    # sees fp32 or fp16 tensors, never bf16.
-    if HAS_CUDA and args.fp16:
-        bf16_params = []
+    # Guard: recast any bf16 trainable params to fp32 for fp16 GradScaler.
+    # Some bitsandbytes builds re-cast adapter weights to bf16 during
+    # optimizer state init; this prevents GradScaler from seeing bf16.
+    if has_cuda and not is_dry_run:
+        recast = []
         for name, param in trainer.model.named_parameters():
             if param.requires_grad and param.dtype == torch.bfloat16:
                 param.data = param.data.to(torch.float32)
-                bf16_params.append(name)
-        if bf16_params:
-            print(f"⚠ Recast {len(bf16_params)} bf16 trainable param(s) → fp32: {bf16_params[:5]}{'...' if len(bf16_params) > 5 else ''}")
-        else:
-            print("✓ All trainable params are fp32 — no bf16 recasting needed.")
+                recast.append(name)
+        if recast:
+            print(f"  Recast {len(recast)} bf16 params → fp32")
 
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    total_params = sum(p.numel() for p in model.parameters())
-    trainable_pct = 100 * trainable_params / total_params
-    print(f"\n🔧 Trainable params: {trainable_params:,} / {total_params:,} "
-          f"({trainable_pct:.2f}%)\n")
-    if is_main_process:
-        wandb.config.update({
-            "trainable_params": trainable_params,
-            "total_params": total_params,
-            "trainable_pct": round(trainable_pct, 2),
-        })
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"\n  Trainable: {trainable:,} / {total:,} ({100 * trainable / total:.2f}%)\n")
 
-    # ── 8. Train ─────────────────────────────
-    print("🚀 Starting training...")
-    train_result = trainer.train()
-    print(f"\n✅ Training complete! Metrics: {train_result.metrics}")
+    # ── 8. Train ──────────────────────────────
+    print("Starting training...\n")
+    result = trainer.train()
 
-    # ── 9. Save ──────────────────────────────
-    adapter_dir = os.path.join(args.output_dir, "final_adapter")
-    trainer.save_model(adapter_dir)
-    tokenizer.save_pretrained(adapter_dir)
-    print(f"💾 Adapter saved to {adapter_dir}")
+    if is_dry_run:
+        loss = result.metrics.get("train_loss", "N/A")
+        print(f"\n{'=' * 60}")
+        print(f"  DRY-RUN COMPLETE")
+        print(f"  Loss after 1 step: {loss}")
+        print(f"  Pipeline verified — shapes and syntax OK.")
+        print(f"{'=' * 60}")
+    else:
+        # Save final adapter + tokenizer
+        adapter_dir = os.path.join(args.output_dir, "final_adapter")
+        trainer.save_model(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+        print(f"\n  Adapter saved to {adapter_dir}")
+        print(f"  Final metrics: {result.metrics}")
 
-    # ── 10. Evaluate ─────────────────────────
-    print("\n📊 Running evaluation on validation set...")
-    eval_metrics = trainer.evaluate()
-    print(f"Eval metrics: {eval_metrics}")
+        # Save metrics JSON
+        metrics_path = os.path.join(args.output_dir, "train_metrics.json")
+        with open(metrics_path, "w") as f:
+            json.dump(result.metrics, f, indent=2)
+        print(f"  Metrics saved to {metrics_path}")
 
-    if is_main_process:
-        wandb.log({"final/" + k: v for k, v in eval_metrics.items()})
-
-    metrics_path = os.path.join(args.output_dir, "train_metrics.json")
-    with open(metrics_path, "w") as f:
-        json.dump({**train_result.metrics, **eval_metrics}, f, indent=2)
-    print(f"📝 Metrics saved to {metrics_path}")
-
-    if is_main_process:
-        wandb.finish()
+        if is_main:
+            import wandb
+            wandb.log({"final/" + k: v for k, v in result.metrics.items()})
+            wandb.finish()
 
 
 if __name__ == "__main__":

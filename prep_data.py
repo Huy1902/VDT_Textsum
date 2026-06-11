@@ -589,7 +589,7 @@ async def main():
     random.shuffle(test_set)
 
     train_path = os.path.join(OUTPUT_DIR, "sft_train.jsonl")
-    test_path = os.path.join(OUTPUT_DIR, "sft_test_gold.jsonl")
+    test_path = os.path.join(OUTPUT_DIR, "sft_test.jsonl")
 
     with open(train_path, "w", encoding="utf-8") as f:
         for rec in train_set:
