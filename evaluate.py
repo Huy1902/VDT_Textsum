@@ -8,18 +8,18 @@ establish a baseline to compare against.
 Usage
 -----
   # Evaluate Qwen3-0.6B-base on val set
-  python evaluate_baseline.py --model_name Qwen/Qwen3-0.6B-base
+  python evaluate.py --model_name Qwen/Qwen3-0.6B-base
 
   # Evaluate Qwen3-4B-base on test set with more samples
-  python evaluate_baseline.py \
+  python evaluate.py \
       --model_name Qwen/Qwen3-4B-base \
-      --split test \
+      --split sft_test \
       --num_samples 200
 
   # Evaluate a finetuned adapter
-  python evaluate_baseline.py \
+  python evaluate.py \
       --model_name Qwen/Qwen3-4B-base \
-      --adapter_path ./checkpoints/qwen3-sft-qlora/final_adapter \
+      --adapter_path ./checkpoints/qwen3-sft-dora/final_adapter \
       --wandb_run_name eval-sft-epoch3
 """
 
@@ -39,13 +39,6 @@ from peft import PeftModel
 from rouge_score import rouge_scorer
 
 
-# ──────────────────────────────────────────────
-# Same system prompt as SFT training
-# ──────────────────────────────────────────────
-SYSTEM_PROMPT = (
-    "Bạn là một trợ lý AI chuyên tóm tắt văn bản tiếng Việt. "
-    "Hãy đọc văn bản nguồn và viết một bản tóm tắt ngắn gọn, chính xác và trung thực."
-)
 
 
 def parse_args():
@@ -58,9 +51,9 @@ def parse_args():
                     help="Path to LoRA adapter. If None, evaluates the raw base model.")
 
     # Data
-    p.add_argument("--data_dir", type=str, default="data_splits",
-                    help="Directory containing train.jsonl, val.jsonl, test.jsonl")
-    p.add_argument("--split", type=str, default="val", choices=["val", "test"],
+    p.add_argument("--data_dir", type=str, default="sft_style_data",
+                    help="Directory containing sft_train.jsonl, sft_test.jsonl")
+    p.add_argument("--split", type=str, default="sft_test", choices=["sft_train", "sft_test"],
                     help="Which split to evaluate on")
     p.add_argument("--num_samples", type=int, default=100,
                     help="Number of samples to evaluate. Use -1 for all.")
@@ -145,11 +138,7 @@ def compute_perplexity(model, tokenizer, examples, max_length=1536, batch_size=1
 
         texts = []
         for ex in batch:
-            messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": ex["source_text"]},
-                {"role": "assistant", "content": ex["target_text"]},
-            ]
+            messages = ex["messages"]
             text = tokenizer.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=False
             )
@@ -180,10 +169,7 @@ def generate_summaries(model, tokenizer, examples, max_new_tokens=256, max_input
     predictions = []
 
     for ex in tqdm(examples, desc="Generating summaries"):
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": ex["source_text"]},
-        ]
+        messages = [m for m in ex["messages"] if m["role"] != "assistant"]
         inputs = tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=True,
@@ -290,7 +276,10 @@ def main():
         max_new_tokens=args.max_new_tokens,
         max_input_length=args.max_input_length,
     )
-    references = [ex["target_text"] for ex in examples]
+    references = [
+        next(m["content"] for m in ex["messages"] if m["role"] == "assistant")
+        for ex in examples
+    ]
 
     rouge_scores = compute_rouge(predictions, references)
     print(f"  ROUGE-1: {rouge_scores['rouge1']:.4f}")
@@ -311,14 +300,23 @@ def main():
     wandb.log(metrics)
     wandb.summary.update(metrics)
 
+    # ── Qualitative Generation (~10 samples) ──
+    print("\n" + "─"*60)
+    print("🔍 QUALITATIVE GENERATION (10 SAMPLES)")
+    print("─"*60)
+    for i in range(min(10, len(examples))):
+        source = next((m["content"] for m in examples[i]["messages"] if m["role"] == "user"), "")
+        print(f"\n[Sample {i+1}]")
+        print(f"Source (first 100): {source[:100]}...")
+        print(f"Reference:          {references[i]}")
+        print(f"Prediction:         {predictions[i]}")
+    print("─"*60 + "\n")
+
     # Log a W&B table with sample predictions
     table = wandb.Table(columns=["source (first 300)", "reference", "prediction"])
-    for src, ref, pred in zip(
-        [ex["source_text"][:300] for ex in examples[:20]],
-        references[:20],
-        predictions[:20],
-    ):
-        table.add_data(src, ref, pred)
+    for i, (ref, pred) in enumerate(zip(references[:20], predictions[:20])):
+        src = next((m["content"] for m in examples[i]["messages"] if m["role"] == "user"), "")
+        table.add_data(src[:300], ref, pred)
     wandb.log({"predictions": table})
 
     # ── 4. Save locally ───────────────────────
@@ -331,10 +329,11 @@ def main():
 
     predictions_path = os.path.join(results_dir, "predictions.jsonl")
     with open(predictions_path, "w", encoding="utf-8") as f:
-        for ex, pred in zip(examples, predictions):
+        for ex, pred, ref in zip(examples, predictions, references):
+            src = next((m["content"] for m in ex["messages"] if m["role"] == "user"), "")
             json.dump({
-                "source_text": ex["source_text"],
-                "reference": ex["target_text"],
+                "source_text": src,
+                "reference": ref,
                 "prediction": pred,
             }, f, ensure_ascii=False)
             f.write("\n")
