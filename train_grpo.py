@@ -1,0 +1,555 @@
+"""
+GRPO alignment for controllable Vietnamese text summarization.
+
+Uses TRL's GRPOTrainer with three composite reward functions:
+  - reward_style      : Does the summary match the requested Vietnamese writing style?
+  - reward_faithfulness: Does the summary stay faithful to the source (n-gram overlap)?
+  - reward_length     : Is the summary within a reasonable length band?
+
+Memory protections for Kaggle T4×2:
+  - 4B model  → num_generations=2 (k=2) to prevent OOM
+  - 0.6B model → num_generations=4 (k=4)
+  - max_completion_length=150 enforced for both models
+
+References
+----------
+  GRPO    : Shao et al., "DeepSeekMath: Pushing the Limits of Mathematical Reasoning" (2024)
+  DoRA    : Liu et al., "DoRA: Weight-Decomposed Low-Rank Adaptation" (ICML 2024)
+  QLoRA   : Dettmers et al., "QLoRA: Efficient Finetuning of Quantized LLMs" (NeurIPS 2023)
+
+Usage
+-----
+  # CPU dry-run (verifies reward logic + pipeline syntax)
+  python train_grpo.py --model-size 0.6b --dry-run
+
+  # Full Kaggle training on T4×2
+  accelerate launch --num_processes 2 train_grpo.py --model-size 4b
+"""
+
+import os
+import re
+import argparse
+import torch
+
+from datasets import load_dataset
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+)
+from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
+from trl import GRPOTrainer, GRPOConfig
+
+
+# ──────────────────────────────────────────────
+# Constants
+# ──────────────────────────────────────────────
+
+MODEL_MAP = {
+    "0.6b": "Qwen/Qwen3-0.6B",
+    "4b":   "Qwen/Qwen3-4B",
+}
+
+GRPO_DATA = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "sft_style_data", "grpo_prompts.jsonl"
+)
+
+# Vietnamese writing styles used during data preparation (prep_grpo_data.py).
+# Each prompt's system message contains one of these target styles.
+STYLES = [
+    "báo chí",       # journalism / news
+    "sinh hoạt",     # everyday / conversational
+    "chính luận",    # political commentary / editorial
+    "khoa học",      # scientific / academic
+    "hành chính",    # administrative / bureaucratic
+]
+
+# Style-characteristic keyword lexicons — lightweight heuristic that avoids
+# loading heavy NLU models inside reward functions, keeping GRPO training fast.
+STYLE_KEYWORDS: dict[str, list[str]] = {
+    "báo chí": [
+        "theo", "cho biết", "ngày", "tại", "phóng viên", "nguồn tin",
+        "sự kiện", "thông tin", "được biết", "hiện nay",
+    ],
+    "sinh hoạt": [
+        "mình", "bạn", "à", "nhé", "nha", "ơi", "thôi", "vậy",
+        "cũng", "hay", "kiểu", "luôn",
+    ],
+    "chính luận": [
+        "cần", "phải", "quan điểm", "nhận định", "chủ trương", "chính sách",
+        "tư tưởng", "lập trường", "đảng", "nhà nước", "đồng chí",
+    ],
+    "khoa học": [
+        "nghiên cứu", "phương pháp", "kết quả", "thí nghiệm", "phân tích",
+        "dữ liệu", "giả thuyết", "mô hình", "kết luận", "tỷ lệ",
+    ],
+    "hành chính": [
+        "quyết định", "căn cứ", "điều", "khoản", "theo quy định",
+        "ban hành", "thực hiện", "báo cáo", "công văn", "số",
+    ],
+}
+
+
+# ──────────────────────────────────────────────
+# CLI
+# ──────────────────────────────────────────────
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description="GRPO alignment with composite rewards for Vietnamese summarization"
+    )
+
+    # Model
+    p.add_argument("--model-size", choices=["0.6b", "4b"], default="4b",
+                   help="Qwen3 variant to align")
+    p.add_argument("--adapter-path", type=str, default=None,
+                   help="Path to SFT DoRA adapter (from sft_dora.py). "
+                        "If None, trains from the raw base model.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="CPU dry-run: dummy model, 2 rows, num_generations=2, 1 step")
+
+    # Training
+    p.add_argument("--num-train-epochs", type=int, default=1)
+    p.add_argument("--learning-rate", type=float, default=5e-7,
+                   help="GRPO learning rate (default: 5e-7)")
+    p.add_argument("--beta", type=float, default=0.04,
+                   help="KL penalty coefficient (default: 0.04)")
+    p.add_argument("--warmup-ratio", type=float, default=0.05)
+    p.add_argument("--per-device-train-batch-size", type=int, default=1)
+    p.add_argument("--gradient-accumulation-steps", type=int, default=4)
+    p.add_argument("--max-completion-length", type=int, default=150,
+                   help="Strict max_new_tokens during generation rollouts (default: 150)")
+    # Note: max_prompt_length is handled upstream in prep_grpo_data.py
+    # (documents truncated to 1024 tokens before GRPO prompt creation).
+    p.add_argument("--logging-steps", type=int, default=10)
+    p.add_argument("--save-steps", type=int, default=200)
+    p.add_argument("--output-dir", type=str,
+                   default="./checkpoints/qwen3-grpo")
+    p.add_argument("--seed", type=int, default=42)
+
+    # W&B
+    p.add_argument("--wandb-project", type=str, default="vdt-textsum-grpo")
+    p.add_argument("--wandb-run-name", type=str, default=None)
+
+    return p.parse_args()
+
+
+# ──────────────────────────────────────────────
+# Reward Functions
+# ──────────────────────────────────────────────
+
+def _extract_content(completion) -> str:
+    """Extract plain text from a completion.
+
+    In conversational format, completions are lists of message dicts
+    e.g. [{"role": "assistant", "content": "..."}].
+    In standard format, completions are plain strings.
+    """
+    if isinstance(completion, list):
+        # Conversational format — return the last assistant message content
+        for msg in reversed(completion):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                return msg.get("content", "")
+        # Fallback: concatenate all content
+        return " ".join(
+            msg.get("content", "") for msg in completion
+            if isinstance(msg, dict)
+        )
+    return str(completion)
+
+
+def _extract_style_from_prompt(prompt) -> str:
+    """Extract the target style from the system message in the prompt.
+
+    The prompt is in conversational format: [{"role": "system", "content": "..."},
+    {"role": "user", "content": "..."}]. The system message contains the style
+    instruction like: "... theo phong cách: khoa học."
+    """
+    if isinstance(prompt, list):
+        for msg in prompt:
+            if isinstance(msg, dict) and msg.get("role") == "system":
+                content = msg.get("content", "")
+                # Pattern from prep_grpo_data.py: "... phong cách: {style}."
+                match = re.search(r"phong cách:\s*(.+?)\.?\s*$", content)
+                if match:
+                    return match.group(1).strip()
+    return ""
+
+
+def _extract_source_text(prompt) -> str:
+    """Extract the source document from the user message in the prompt."""
+    if isinstance(prompt, list):
+        for msg in prompt:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                return msg.get("content", "")
+    return str(prompt)
+
+
+def reward_style(completions, prompts, **kwargs) -> list[float]:
+    """Reward based on style adherence.
+
+    Measures how well the generated summary matches the requested Vietnamese
+    writing style by counting style-characteristic keyword hits. Normalized
+    to [0.0, 1.0] with sigmoid-like scaling.
+
+    Higher reward when the summary uses vocabulary characteristic of the
+    target style. Returns 0.0 for empty completions.
+    """
+    rewards = []
+    for completion, prompt in zip(completions, prompts):
+        text = _extract_content(completion).lower()
+        style = _extract_style_from_prompt(prompt)
+
+        if not text.strip() or style not in STYLE_KEYWORDS:
+            rewards.append(0.0)
+            continue
+
+        keywords = STYLE_KEYWORDS[style]
+        hits = sum(1 for kw in keywords if kw in text)
+        # Normalize: ratio of keyword hits, cap at 1.0
+        ratio = hits / len(keywords)
+        # Smooth scaling: reward in [0, 1]
+        reward = min(1.0, ratio * 2.0)  # 50% keyword coverage → reward 1.0
+        rewards.append(reward)
+
+    return rewards
+
+
+def reward_faithfulness(completions, prompts, **kwargs) -> list[float]:
+    """Reward based on faithfulness (extractive overlap).
+
+    Measures unigram precision of the summary against the source document.
+    A faithful summary should re-use key terms from the original document.
+    This is a lightweight proxy for factuality — no external model needed.
+
+    Returns a reward in [0.0, 1.0].
+    """
+    rewards = []
+    for completion, prompt in zip(completions, prompts):
+        summary = _extract_content(completion).lower()
+        source = _extract_source_text(prompt).lower()
+
+        if not summary.strip() or not source.strip():
+            rewards.append(0.0)
+            continue
+
+        # Unigram overlap (precision-oriented)
+        summary_tokens = set(summary.split())
+        source_tokens = set(source.split())
+
+        if not summary_tokens:
+            rewards.append(0.0)
+            continue
+
+        overlap = summary_tokens & source_tokens
+        precision = len(overlap) / len(summary_tokens)
+
+        # Scale: precision above 0.3 is considered good for abstractive summaries
+        # We want to reward extractive faithfulness without punishing paraphrasing
+        reward = min(1.0, precision / 0.5)  # 50% unigram precision → full reward
+        rewards.append(reward)
+
+    return rewards
+
+
+def reward_length(completions, **kwargs) -> list[float]:
+    """Reward based on summary length.
+
+    Penalizes summaries that are too short (< 20 chars) or too long (> 500 chars).
+    Optimal range: 50-300 characters. Returns a reward in [0.0, 1.0].
+
+    This prevents mode collapse to either empty outputs or verbose copying.
+    """
+    rewards = []
+    for completion in completions:
+        text = _extract_content(completion)
+        length = len(text.strip())
+
+        if length < 20:
+            # Too short — likely degenerate
+            reward = 0.0
+        elif length < 50:
+            # Below optimal — linearly ramp up
+            reward = (length - 20) / 30.0  # 0.0 at 20, 1.0 at 50
+        elif length <= 300:
+            # Optimal range — full reward
+            reward = 1.0
+        elif length <= 500:
+            # Above optimal — linearly ramp down
+            reward = 1.0 - (length - 300) / 200.0  # 1.0 at 300, 0.0 at 500
+        else:
+            # Too long — likely copying the source
+            reward = 0.0
+
+        rewards.append(reward)
+
+    return rewards
+
+
+# ──────────────────────────────────────────────
+# Main
+# ──────────────────────────────────────────────
+
+def main():
+    args = parse_args()
+    model_name = MODEL_MAP[args.model_size]
+    is_dry_run = args.dry_run
+    has_cuda = torch.cuda.is_available()
+    is_main = int(os.environ.get("LOCAL_RANK", 0)) == 0
+
+    if not is_dry_run and not has_cuda:
+        raise RuntimeError(
+            "Full training requires CUDA GPU. Use --dry-run for CPU validation."
+        )
+
+    # ── Kaggle memory protections ─────────────
+    # Strictly limit num_generations based on model size to prevent OOM.
+    if is_dry_run:
+        num_generations = 2
+    elif args.model_size == "4b":
+        num_generations = 2   # k=2 — strict limit for 4B on T4×2
+    else:  # 0.6b
+        num_generations = 4   # k=4 — 0.6B fits more generations
+
+    print("=" * 60)
+    print(f"  GRPO Alignment — {model_name}")
+    print(f"  SFT Adapter: {args.adapter_path or '(none — raw base model)'}")
+    print(f"  Mode: {'DRY-RUN (CPU, 2 rows, 1 step)' if is_dry_run else 'FULL (Kaggle T4)'}")
+    print(f"  num_generations (k): {num_generations}")
+    print(f"  max_completion_length: {args.max_completion_length}")
+    print(f"  beta (KL penalty): {args.beta}")
+    print(f"  learning_rate: {args.learning_rate}")
+    if has_cuda:
+        print(f"  GPU: {torch.cuda.device_count()} × {torch.cuda.get_device_name(0)}")
+    print("=" * 60)
+
+    # ── 1. Tokenizer ──────────────────────────
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name, trust_remote_code=True
+    )
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"  # Required for generation in GRPO
+
+    # ── 2. Model ──────────────────────────────
+    # GRPO aligns the SFT-finetuned model, not the raw base.
+    # Pipeline: Base → SFT (sft_dora.py) → GRPO (this script).
+    if is_dry_run:
+        # CPU, full precision, no quantization — use smallest model
+        dry_run_model = MODEL_MAP["0.6b"]
+        model = AutoModelForCausalLM.from_pretrained(
+            dry_run_model,
+            torch_dtype=torch.float32,
+            device_map="cpu",
+            trust_remote_code=True,
+        )
+        # Override tokenizer to match the dry-run model
+        tokenizer = AutoTokenizer.from_pretrained(
+            dry_run_model, trust_remote_code=True
+        )
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        # Load SFT adapter if provided (optional for dry-run)
+        if args.adapter_path:
+            print(f"  Loading SFT adapter: {args.adapter_path}")
+            model = PeftModel.from_pretrained(model, args.adapter_path)
+            model = model.merge_and_unload()  # Merge for clean GRPO training
+            print(f"  ✓ Adapter merged into base model")
+    else:
+        # 4-bit NF4 quantization for Kaggle T4
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        )
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            quantization_config=bnb_config,
+            device_map={"": local_rank},
+            torch_dtype=torch.float32,
+            trust_remote_code=True,
+            attn_implementation="eager",
+        )
+        model = prepare_model_for_kbit_training(
+            model, use_gradient_checkpointing=True
+        )
+        # Load SFT DoRA adapter from sft_dora.py output
+        if args.adapter_path:
+            print(f"  Loading SFT adapter: {args.adapter_path}")
+            model = PeftModel.from_pretrained(
+                model, args.adapter_path, is_trainable=True
+            )
+            print(f"  ✓ SFT adapter loaded (trainable for GRPO)")
+        else:
+            print("  ⚠ No --adapter-path provided. Training from raw base model.")
+
+    model.config.use_cache = False
+
+    # ── 3. Dataset ────────────────────────────
+    dataset = load_dataset("json", data_files=GRPO_DATA, split="train")
+
+    if is_dry_run:
+        dataset = dataset.select(range(2))
+        print(f"\n  Dry-run dataset: {len(dataset)} rows from grpo_prompts.jsonl")
+    else:
+        print(f"\n  GRPO dataset: {len(dataset):,} rows")
+
+    # Rename 'messages' to 'prompt' — TRL GRPOTrainer expects a 'prompt' column
+    # for conversational format. The 'style' column is passed through as kwargs
+    # to reward functions automatically.
+    dataset = dataset.rename_column("messages", "prompt")
+
+    print(f"  Columns: {dataset.column_names}")
+    print(f"  Sample prompt (first msg): {dataset[0]['prompt'][0]}")
+
+    # ── 4. LoRA adapter config ────────────────
+    # If an SFT adapter is loaded, we continue training it (no new LoRA).
+    # If no adapter, create fresh DoRA layers for GRPO from scratch.
+    if args.adapter_path:
+        lora_config = None  # Already loaded via PeftModel.from_pretrained
+    else:
+        lora_config = LoraConfig(
+            r=64,
+            lora_alpha=128,
+            lora_dropout=0.05,
+            target_modules="all-linear",
+            use_dora=True,
+            task_type="CAUSAL_LM",
+        )
+
+    # ── 5. GRPO training config ───────────────
+    training_args = GRPOConfig(
+        output_dir=args.output_dir,
+
+        # GRPO-specific
+        num_generations=num_generations,
+        max_completion_length=args.max_completion_length,  # Strict: 150 tokens
+
+        beta=args.beta,                                    # KL penalty: 0.04
+        loss_type="dr_grpo",  # Dr.GRPO: eliminates response-length bias
+
+        # Reward weights: [style, faithfulness, length]
+        reward_weights=[0.4, 0.4, 0.2],
+
+        # Steps / epochs
+        num_train_epochs=1 if is_dry_run else args.num_train_epochs,
+        max_steps=1 if is_dry_run else -1,
+
+        # Batch
+        per_device_train_batch_size=(
+            1 if is_dry_run else args.per_device_train_batch_size
+        ),
+        gradient_accumulation_steps=(
+            1 if is_dry_run else args.gradient_accumulation_steps
+        ),
+
+        # Optimizer
+        optim="adamw_torch" if is_dry_run else "paged_adamw_8bit",
+        learning_rate=args.learning_rate,  # 5e-7
+        warmup_ratio=args.warmup_ratio,
+        weight_decay=0.01,
+        lr_scheduler_type="cosine",
+        max_grad_norm=0.3,
+
+        # Precision
+        fp16=False if is_dry_run else (has_cuda and True),
+        bf16=False,
+        gradient_checkpointing=False if is_dry_run else True,
+        gradient_checkpointing_kwargs=(
+            None if is_dry_run else {"use_reentrant": False}
+        ),
+
+        # Logging / save
+        logging_strategy="steps",
+        logging_steps=1 if is_dry_run else args.logging_steps,
+        save_strategy="no" if is_dry_run else "steps",
+        save_steps=None if is_dry_run else args.save_steps,
+        save_total_limit=3,
+        log_completions=True,  # Log generated completions for inspection
+
+        # Generation kwargs — disable thinking mode for Qwen3
+        chat_template_kwargs={"enable_thinking": False},
+
+        # Misc
+        seed=args.seed,
+        report_to="none" if is_dry_run else "wandb",
+        dataloader_num_workers=0 if is_dry_run else 2,
+        dataloader_pin_memory=not is_dry_run,
+        ddp_find_unused_parameters=False,
+    )
+
+    # ── 6. W&B init (full mode only) ─────────
+    if not is_dry_run and is_main:
+        import wandb
+        model_short = model_name.split("/")[-1]
+        run_name = args.wandb_run_name or f"grpo-{model_short}"
+        wandb.init(
+            project=args.wandb_project,
+            name=run_name,
+            config={
+                **vars(args),
+                "num_generations": num_generations,
+                "reward_weights": [0.4, 0.4, 0.2],
+            },
+            tags=["grpo", "alignment", model_short],
+        )
+        os.environ["WANDB_PROJECT"] = args.wandb_project
+
+    # ── 7. Trainer ────────────────────────────
+    trainer = GRPOTrainer(
+        model=model,
+        args=training_args,
+        train_dataset=dataset,
+        reward_funcs=[reward_style, reward_faithfulness, reward_length],
+        peft_config=lora_config,
+        processing_class=tokenizer,
+    )
+
+    # Guard: recast any bf16 trainable params to fp32 for fp16 GradScaler
+    if has_cuda and not is_dry_run:
+        recast = []
+        for name, param in trainer.model.named_parameters():
+            if param.requires_grad and param.dtype == torch.bfloat16:
+                param.data = param.data.to(torch.float32)
+                recast.append(name)
+        if recast:
+            print(f"  Recast {len(recast)} bf16 params → fp32")
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"\n  Trainable: {trainable:,} / {total:,} ({100 * trainable / total:.2f}%)")
+
+    # ── 8. Train ──────────────────────────────
+    print("\nStarting GRPO training...\n")
+    result = trainer.train()
+
+    if is_dry_run:
+        loss = result.metrics.get("train_loss", "N/A")
+        print(f"\n{'=' * 60}")
+        print(f"  DRY-RUN COMPLETE")
+        print(f"  Loss after 1 step: {loss}")
+        print(f"  Reward functions verified:")
+        print(f"    - reward_style        ✓")
+        print(f"    - reward_faithfulness  ✓")
+        print(f"    - reward_length        ✓")
+        print(f"  Pipeline verified — GRPO shapes and syntax OK.")
+        print(f"{'=' * 60}")
+    else:
+        # Save final adapter + tokenizer
+        adapter_dir = os.path.join(args.output_dir, "final_adapter")
+        trainer.save_model(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+        print(f"\n  Adapter saved to {adapter_dir}")
+        print(f"  Final metrics: {result.metrics}")
+
+        if is_main:
+            import wandb
+            wandb.log({"final/" + k: v for k, v in result.metrics.items()})
+            wandb.finish()
+
+
+if __name__ == "__main__":
+    main()
