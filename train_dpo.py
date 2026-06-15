@@ -110,9 +110,9 @@ def main():
     has_gpu = torch.cuda.is_available()
     training_args = DPOConfig(
         output_dir=args.output_dir,
-        per_device_train_batch_size=1 if args.dry_run else 4,
-        per_device_eval_batch_size=1 if args.dry_run else 4,
-        gradient_accumulation_steps=4,
+        per_device_train_batch_size=1,
+        per_device_eval_batch_size=1,
+        gradient_accumulation_steps=16,
         learning_rate=5e-5,
         lr_scheduler_type="cosine",
         warmup_steps=100 if not args.dry_run else 1,
@@ -128,6 +128,8 @@ def main():
         gradient_checkpointing=True,
         remove_unused_columns=False,
         beta=0.1,
+        max_length=1024,
+        max_prompt_length=512,
     )
 
     # 6. Initialize DPOTrainer
