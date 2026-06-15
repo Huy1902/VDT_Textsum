@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--sft_adapter_path", type=str, default=None, help="Path to SFT adapter (optional)")
     parser.add_argument("--dataset_dir", type=str, default="dpo_data", help="Directory containing DPO dataset")
     parser.add_argument("--output_dir", type=str, default="qwen-dpo-summary", help="Output directory")
+    parser.add_argument("--dry_run", action="store_true", help="Run a quick test on CPU or laptop")
     args = parser.parse_args()
 
     # 1. Load Dataset
@@ -106,21 +107,24 @@ def main():
         )
 
     # 5. DPO Config
+    has_gpu = torch.cuda.is_available()
     training_args = DPOConfig(
         output_dir=args.output_dir,
-        per_device_train_batch_size=4,
-        per_device_eval_batch_size=4,
+        per_device_train_batch_size=1 if args.dry_run else 4,
+        per_device_eval_batch_size=1 if args.dry_run else 4,
         gradient_accumulation_steps=4,
         learning_rate=5e-5,
         lr_scheduler_type="cosine",
-        warmup_steps=100,
+        warmup_steps=100 if not args.dry_run else 1,
         num_train_epochs=1,
+        max_steps=2 if args.dry_run else -1,
         eval_strategy="steps",
-        eval_steps=50,
+        eval_steps=50 if not args.dry_run else 1,
         save_strategy="steps",
-        save_steps=50,
-        logging_steps=10,
-        bf16=True,
+        save_steps=50 if not args.dry_run else 1,
+        logging_steps=10 if not args.dry_run else 1,
+        bf16=has_gpu, # Disable bf16 if CPU
+        use_cpu=not has_gpu,
         gradient_checkpointing=True,
         remove_unused_columns=False,
         beta=0.1,
@@ -134,7 +138,7 @@ def main():
         args=training_args,
         train_dataset=dataset["train"],
         eval_dataset=dataset["test"],
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         peft_config=peft_config,
     )
 
