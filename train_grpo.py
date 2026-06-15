@@ -110,6 +110,12 @@ def parse_args():
 
     # Training
     p.add_argument("--num-train-epochs", type=int, default=1)
+    p.add_argument("--max-steps", type=int, default=500,
+                   help="Max training steps. Kaggle T4×2 budget: ~500 steps "
+                        "(~40s/step × 500 = ~5.5h). Set -1 for full epoch.")
+    p.add_argument("--grpo-sample-size", type=int, default=2000,
+                   help="Subsample N prompts from grpo_prompts.jsonl. "
+                        "Full 10K is too slow for Kaggle. Set -1 for all.")
     p.add_argument("--learning-rate", type=float, default=5e-7,
                    help="GRPO learning rate (default: 5e-7)")
     p.add_argument("--beta", type=float, default=0.04,
@@ -117,8 +123,8 @@ def parse_args():
     p.add_argument("--warmup-ratio", type=float, default=0.05)
     p.add_argument("--per-device-train-batch-size", type=int, default=1)
     p.add_argument("--gradient-accumulation-steps", type=int, default=4)
-    p.add_argument("--max-completion-length", type=int, default=150,
-                   help="Strict max_new_tokens during generation rollouts (default: 150)")
+    p.add_argument("--max-completion-length", type=int, default=128,
+                   help="Strict max_new_tokens during generation rollouts (default: 128)")
     # Note: max_prompt_length is handled upstream in prep_grpo_data.py
     # (documents truncated to 1024 tokens before GRPO prompt creation).
     p.add_argument("--logging-steps", type=int, default=10)
@@ -390,12 +396,28 @@ def main():
 
     # ── 3. Dataset ────────────────────────────
     dataset = load_dataset("json", data_files=GRPO_DATA, split="train")
+    full_size = len(dataset)
 
     if is_dry_run:
         dataset = dataset.select(range(2))
         print(f"\n  Dry-run dataset: {len(dataset)} rows from grpo_prompts.jsonl")
     else:
-        print(f"\n  GRPO dataset: {len(dataset):,} rows")
+        # Subsample for Kaggle time budget
+        if args.grpo_sample_size > 0 and args.grpo_sample_size < full_size:
+            dataset = dataset.shuffle(seed=args.seed).select(
+                range(args.grpo_sample_size)
+            )
+            print(f"\n  GRPO dataset: {len(dataset):,} / {full_size:,} rows "
+                  f"(subsampled for Kaggle time budget)")
+        else:
+            print(f"\n  GRPO dataset: {len(dataset):,} rows")
+
+        # Time estimate
+        num_devices = max(1, torch.cuda.device_count())
+        micro_batches = len(dataset) // (args.per_device_train_batch_size * num_devices)
+        effective_steps = min(micro_batches, args.max_steps) if args.max_steps > 0 else micro_batches
+        est_hours = effective_steps * 40 / 3600  # ~40s/step on T4
+        print(f"  Estimated steps: {effective_steps:,} (~{est_hours:.1f}h on T4×2)")
 
     # Rename 'messages' to 'prompt' — TRL GRPOTrainer expects a 'prompt' column
     # for conversational format. The 'style' column is passed through as kwargs
@@ -436,7 +458,7 @@ def main():
 
         # Steps / epochs
         num_train_epochs=1 if is_dry_run else args.num_train_epochs,
-        max_steps=1 if is_dry_run else -1,
+        max_steps=1 if is_dry_run else args.max_steps,
 
         # Batch
         per_device_train_batch_size=(

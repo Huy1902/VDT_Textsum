@@ -1,0 +1,19 @@
+
+    === DPO Dataset Generation Report ===
+    Total articles: 200
+    Complete articles: 198
+    Incomplete articles: 195
+    Generated summaries: 414
+    
+    Total DPO pairs: 3984
+    Pairs per style:
+      - báo chí: 798
+      - chính luận: 795
+      - hành chính: 798
+      - sinh hoạt: 795
+      - khoa học: 798
+
+    Hard negative ratio: 69.93% (2786/3984)
+    Train size: 3585
+    Validation size: 399
+    =====================================
