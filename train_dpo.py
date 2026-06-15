@@ -128,8 +128,6 @@ def main():
         gradient_checkpointing=True,
         remove_unused_columns=False,
         beta=0.1,
-        max_length=1024,
-        max_prompt_length=512,
     )
 
     # 6. Initialize DPOTrainer
@@ -142,6 +140,8 @@ def main():
         eval_dataset=dataset["test"],
         processing_class=tokenizer,
         peft_config=peft_config,
+        max_length=1024,
+        max_prompt_length=512,
     )
 
     # 7. Train
