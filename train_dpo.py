@@ -127,6 +127,7 @@ def main():
         use_cpu=not has_gpu,
         gradient_checkpointing=True,
         remove_unused_columns=False,
+        ddp_find_unused_parameters=False,
         beta=0.1,
         max_length=1024,
     )
