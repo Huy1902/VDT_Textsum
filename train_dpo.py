@@ -115,7 +115,7 @@ def main():
         lr_scheduler_type="cosine",
         warmup_steps=100,
         num_train_epochs=1,
-        evaluation_strategy="steps",
+        eval_strategy="steps",
         eval_steps=50,
         save_strategy="steps",
         save_steps=50,
