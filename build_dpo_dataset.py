@@ -129,7 +129,7 @@ async def generate_missing_styles_async(incomplete_articles: Dict[str, Dict[str,
     BASE_URL = os.getenv("API_BASE_URL", "https://mkp-api.fptcloud.com")
     API_KEY = os.getenv("FPT_KEY")
     # Determine the model name from env if not provided, else fallback to Qwen3-32B
-    MODEL_NAME = os.getenv("MODEL_NAME", "Qwen3-32B")
+    MODEL_NAME = os.getenv("MODEL_NAME", "Qwen3.6-27B")
     
     logging.info(f"Step 4: Generating missing styles using {MODEL_NAME} via FPT API (Async, max_concurrent={max_concurrent})")
     
