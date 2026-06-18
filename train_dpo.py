@@ -30,7 +30,36 @@ def format_dataset(example):
     return example
 
 import argparse
+import shutil
 from peft import PeftModel
+
+def merge_sft_adapter(model_id, adapter_path, output_dir):
+    print(f"Merging SFT adapter from {adapter_path} into base model...")
+    from peft import AutoPeftModelForCausalLM
+    from transformers import AutoTokenizer
+    import torch
+    
+    # Load base model + adapter in fp16
+    model = AutoPeftModelForCausalLM.from_pretrained(
+        adapter_path,
+        torch_dtype=torch.float16,
+        device_map="cpu",
+    )
+    
+    # Merge and unload
+    model = model.merge_and_unload()
+    
+    # Save the merged model
+    merged_path = os.path.join(output_dir, "merged_sft_model")
+    os.makedirs(merged_path, exist_ok=True)
+    model.save_pretrained(merged_path)
+    
+    # Save tokenizer
+    tokenizer = AutoTokenizer.from_pretrained(adapter_path)
+    tokenizer.save_pretrained(merged_path)
+    
+    print(f"Merged model saved to {merged_path}")
+    return merged_path
 
 def main():
     parser = argparse.ArgumentParser(description="DPO Training for Text Summarization")
@@ -40,6 +69,16 @@ def main():
     parser.add_argument("--output_dir", type=str, default="qwen-dpo-summary", help="Output directory")
     parser.add_argument("--dry_run", action="store_true", help="Run a quick test on CPU or laptop")
     args = parser.parse_args()
+
+    # 0. Merge SFT Adapter if provided
+    active_model_id = args.model_id
+    if args.sft_adapter_path:
+        merged_path = os.path.join(args.output_dir, "merged_sft_model")
+        if not os.path.exists(merged_path):
+            active_model_id = merge_sft_adapter(args.model_id, args.sft_adapter_path, args.output_dir)
+        else:
+            print(f"Merged model already exists at {merged_path}. Using it.")
+            active_model_id = merged_path
 
     # 1. Load Dataset
     print("Loading dataset...")
@@ -52,7 +91,7 @@ def main():
     )
 
     # 2. Setup Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.model_id)
+    tokenizer = AutoTokenizer.from_pretrained(active_model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -80,7 +119,7 @@ def main():
 
     print("Loading model in 4-bit...")
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_id,
+        active_model_id,
         quantization_config=bnb_config,
         device_map="auto",
         torch_dtype=torch.bfloat16,
@@ -90,21 +129,18 @@ def main():
     model.config.use_cache = False
 
     # 4. LoRA / PEFT Configuration
-    peft_config = None
-    if args.sft_adapter_path:
-        print(f"Loading SFT adapter from {args.sft_adapter_path}...")
-        model = PeftModel.from_pretrained(model, args.sft_adapter_path, is_trainable=True)
-        # We pass peft_config=None to DPOTrainer because the model is already a PEFT model
-    else:
-        print("No SFT adapter provided. Creating a new LoRA adapter...")
-        peft_config = LoraConfig(
-            r=16,
-            lora_alpha=32,
-            lora_dropout=0.05,
-            bias="none",
-            task_type="CAUSAL_LM",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-        )
+    # We now always create a NEW adapter for DPO.
+    # Because we merged the SFT adapter into active_model_id,
+    # the disabled reference model will naturally be the SFT model!
+    print("Creating a new LoRA adapter for DPO phase...")
+    peft_config = LoraConfig(
+        r=16,
+        lora_alpha=32,
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    )
 
     # 5. DPO Config
     has_gpu = torch.cuda.is_available()
@@ -129,7 +165,8 @@ def main():
         remove_unused_columns=False,
         ddp_find_unused_parameters=False,
         beta=0.1,
-        max_length=1024,
+        max_length=2048,
+        max_prompt_length=1536,
     )
 
     # 6. Initialize DPOTrainer
