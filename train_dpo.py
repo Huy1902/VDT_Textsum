@@ -178,7 +178,6 @@ def main():
         eval_dataset=dataset["test"],
         processing_class=tokenizer,
         peft_config=peft_config,
-        max_prompt_length=1536,
     )
 
     # 7. Train
