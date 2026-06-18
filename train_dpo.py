@@ -165,6 +165,7 @@ def main():
         remove_unused_columns=False,
         ddp_find_unused_parameters=False,
         beta=0.1,
+        max_length=2048,
     )
 
     # 6. Initialize DPOTrainer
@@ -177,7 +178,6 @@ def main():
         eval_dataset=dataset["test"],
         processing_class=tokenizer,
         peft_config=peft_config,
-        max_length=2048,
         max_prompt_length=1536,
     )
 
