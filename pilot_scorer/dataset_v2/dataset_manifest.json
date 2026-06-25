@@ -1,0 +1,30 @@
+{
+  "created_at": "2026-06-25T08:56:36.151114+00:00",
+  "seed": 42,
+  "per_class_cap": 500,
+  "total_records": 1913,
+  "train_count": 1531,
+  "val_count": 191,
+  "test_count": 191,
+  "class_distribution": {
+    "báo_chí": 500,
+    "chính_luận": 500,
+    "mạng_xã_hội": 313,
+    "khoa_học": 500,
+    "hành_chính": 100
+  },
+  "label_list": [
+    "báo_chí",
+    "hành_chính",
+    "chính_luận",
+    "khoa_học",
+    "mạng_xã_hội"
+  ],
+  "sources": {
+    "chính_luận": "dataset/functional_styles.jsonl (style=chính luận)",
+    "khoa_học": "dataset/functional_styles.jsonl (style=khoa học)",
+    "hành_chính": "dataset/legal_100_summarization.jsonl",
+    "báo_chí": "dataset/ViMs-Dataset-master (news articles)",
+    "mạng_xã_hội": "dataset/raw_data/DỮ LIỆU MẠNG XÃ HỘI (.docx)"
+  }
+}

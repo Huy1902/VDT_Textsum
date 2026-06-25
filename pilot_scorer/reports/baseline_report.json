@@ -1,0 +1,59 @@
+{
+  "model": "PhoBERT-base-v2 + LogisticRegression",
+  "timestamp": "2026-06-25T09:07:10.639964+00:00",
+  "seed": 42,
+  "max_length": 256,
+  "cv_folds": 5,
+  "cv_accuracy_mean": 0.9189542483660131,
+  "cv_accuracy_std": 0.012297312236749526,
+  "cv_scores": [
+    0.9052287581699346,
+    0.9215686274509803,
+    0.9150326797385621,
+    0.9411764705882353,
+    0.9117647058823529
+  ],
+  "val_accuracy": 0.9162303664921466,
+  "test_accuracy": 0.9270833333333334,
+  "val_f1_macro": 0.9073755548208041,
+  "test_f1_macro": 0.921233993597439,
+  "classification_report_test": "              precision    recall  f1-score   support\n\n     báo_chí       0.92      0.88      0.90        50\n  chính_luận       0.88      0.92      0.90        50\n  hành_chính       0.90      0.90      0.90        10\n    khoa_học       1.00      1.00      1.00        50\n mạng_xã_hội       0.91      0.91      0.91        32\n\n    accuracy                           0.93       192\n   macro avg       0.92      0.92      0.92       192\nweighted avg       0.93      0.93      0.93       192\n",
+  "confusion_matrix_test": [
+    [
+      44,
+      3,
+      1,
+      0,
+      2
+    ],
+    [
+      3,
+      46,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      1,
+      9,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      50,
+      0
+    ],
+    [
+      1,
+      2,
+      0,
+      0,
+      29
+    ]
+  ],
+  "warning_too_easy": false
+}

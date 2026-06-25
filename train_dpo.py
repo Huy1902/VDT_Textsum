@@ -110,19 +110,24 @@ def main():
     dataset = dataset.map(preprocess_dpo)
 
     # 3. Setup QLoRA
+    # T4 GPUs (compute capability 7.5) do NOT support bfloat16.
+    # Use float16 for both quantization compute and training.
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=torch.float16,
         bnb_4bit_use_double_quant=True,
     )
 
-    print("Loading model in 4-bit...")
+    # In distributed mode (accelerate launch), device_map="auto" is INCOMPATIBLE
+    # with DDP. Each process must map the model to its own GPU via LOCAL_RANK.
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    print(f"Loading model in 4-bit on device {local_rank}...")
     model = AutoModelForCausalLM.from_pretrained(
         active_model_id,
         quantization_config=bnb_config,
-        device_map="auto",
-        torch_dtype=torch.bfloat16,
+        device_map={"":  local_rank},
+        torch_dtype=torch.float16,
     )
     
     model = prepare_model_for_kbit_training(model)
@@ -159,9 +164,10 @@ def main():
         save_strategy="steps",
         save_steps=50 if not args.dry_run else 1,
         logging_steps=10 if not args.dry_run else 1,
-        bf16=has_gpu, # Disable bf16 if CPU
+        fp16=has_gpu,  # T4 supports fp16, NOT bf16
         use_cpu=not has_gpu,
         gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
         remove_unused_columns=False,
         ddp_find_unused_parameters=False,
         beta=0.1,
