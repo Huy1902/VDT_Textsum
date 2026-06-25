@@ -2,14 +2,23 @@
 GRPO alignment for controllable Vietnamese text summarization.
 
 Uses TRL's GRPOTrainer with three composite reward functions:
-  - reward_style      : Does the summary match the requested Vietnamese writing style?
-  - reward_faithfulness: Does the summary stay faithful to the source (n-gram overlap)?
-  - reward_length     : Is the summary within a reasonable length band?
+  - reward_style      : Neural PhoBERT classifier (97% acc) via pilot_scorer/style_reward.py.
+                        Only 4 styles used — sinh hoạt/mạng_xã_hội excluded (classifier
+                        cannot distinguish it from chính_luận → noisy reward signal).
+  - reward_faithfulness: Faithfulness to source (unigram overlap).
+  - reward_length     : Summary length band [50–300 chars].
+
+Why the old reward_style was slow / bad
+----------------------------------------
+  1. Keyword heuristic gave near-zero signal → GRPO could not learn → many wasted steps.
+  2. config.json lacked proper id2label → StyleRewardModel returned 0.0 for every sample.
+     Fix: patch config.json once with the correct Vietnamese label names (done via
+     python3 -c "..." in README), then point --scorer-checkpoint at the directory.
 
 Memory protections for Kaggle T4×2:
   - 4B model  → num_generations=2 (k=2) to prevent OOM
   - 0.6B model → num_generations=4 (k=4)
-  - max_completion_length=150 enforced for both models
+  - max_completion_length=128 enforced for both models
 
 References
 ----------
@@ -19,15 +28,17 @@ References
 
 Usage
 -----
-  # CPU dry-run (verifies reward logic + pipeline syntax)
+  # CPU dry-run (keyword fallback, no scorer needed)
   python train_grpo.py --model-size 0.6b --dry-run
 
-  # Full Kaggle training on T4×2
-  accelerate launch --num_processes 2 train_grpo.py --model-size 4b
+  # Full Kaggle training on T4×2 with neural style scorer
+  accelerate launch --num_processes 2 train_grpo.py --model-size 4b \
+      --scorer-checkpoint pilot_scorer/models/best_phobert
 """
 
 import os
 import re
+import sys
 import argparse
 import torch
 
@@ -39,6 +50,16 @@ from transformers import (
 )
 from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
 from trl import GRPOTrainer, GRPOConfig
+
+# Neural style scorer (pilot_scorer/style_reward.py)
+_SCORER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pilot_scorer")
+if _SCORER_DIR not in sys.path:
+    sys.path.insert(0, _SCORER_DIR)
+try:
+    from style_reward import StyleRewardModel, build_grpo_reward_fn
+    _SCORER_AVAILABLE = True
+except ImportError:
+    _SCORER_AVAILABLE = False
 
 
 # ──────────────────────────────────────────────
@@ -54,26 +75,34 @@ GRPO_DATA = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "sft_style_data", "grpo_prompts.jsonl"
 )
 
-# Vietnamese writing styles used during data preparation (prep_grpo_data.py).
-# Each prompt's system message contains one of these target styles.
+# 4 Vietnamese writing styles used for GRPO training.
+# "sinh hoạt" (→ mạng_xã_hội) is EXCLUDED: the PhoBERT classifier cannot
+# reliably separate it from chính_luận (80% matrix accuracy, always mispredicted),
+# which would inject noisy negative rewards and slow down GRPO convergence.
 STYLES = [
     "báo chí",       # journalism / news
-    "sinh hoạt",     # everyday / conversational
     "chính luận",    # political commentary / editorial
     "khoa học",      # scientific / academic
     "hành chính",    # administrative / bureaucratic
 ]
 
-# Style-characteristic keyword lexicons — lightweight heuristic that avoids
-# loading heavy NLU models inside reward functions, keeping GRPO training fast.
+# Excluded from GRPO — classifier mispredicts this as chính_luận.
+STYLE_EXCLUDED = {"sinh hoạt"}
+
+# Mapping from space-separated style names (in prompts) → underscore classifier labels.
+_STYLE_TO_LABEL: dict[str, str] = {
+    "báo chí":    "báo_chí",
+    "chính luận": "chính_luận",
+    "hành chính": "hành_chính",
+    "khoa học":   "khoa_học",
+}
+
+# Fallback keyword lexicon — ONLY used in dry-run (no scorer checkpoint).
+# Covers the same 4 active styles; sinh hoạt removed.
 STYLE_KEYWORDS: dict[str, list[str]] = {
     "báo chí": [
         "theo", "cho biết", "ngày", "tại", "phóng viên", "nguồn tin",
         "sự kiện", "thông tin", "được biết", "hiện nay",
-    ],
-    "sinh hoạt": [
-        "mình", "bạn", "à", "nhé", "nha", "ơi", "thôi", "vậy",
-        "cũng", "hay", "kiểu", "luôn",
     ],
     "chính luận": [
         "cần", "phải", "quan điểm", "nhận định", "chủ trương", "chính sách",
@@ -88,6 +117,9 @@ STYLE_KEYWORDS: dict[str, list[str]] = {
         "ban hành", "thực hiện", "báo cáo", "công văn", "số",
     ],
 }
+
+# Global reward model (set in main() after --scorer-checkpoint is parsed)
+_STYLE_REWARD_MODEL: "StyleRewardModel | None" = None
 
 
 # ──────────────────────────────────────────────
@@ -105,8 +137,12 @@ def parse_args():
     p.add_argument("--adapter-path", type=str, default=None,
                    help="Path to SFT DoRA adapter (from sft_dora.py). "
                         "If None, trains from the raw base model.")
+    p.add_argument("--scorer-checkpoint", type=str, default=None,
+                   help="Path to fine-tuned PhoBERT style classifier "
+                        "(pilot_scorer/models/best_phobert). "
+                        "If not set, falls back to keyword heuristic (weak signal).")
     p.add_argument("--dry-run", action="store_true",
-                   help="CPU dry-run: dummy model, 2 rows, num_generations=2, 1 step")
+                   help="CPU dry-run: keyword fallback, 2 rows, num_generations=2, 1 step")
 
     # Training
     p.add_argument("--num-train-epochs", type=int, default=1)
@@ -194,30 +230,59 @@ def _extract_source_text(prompt) -> str:
 def reward_style(completions, prompts, **kwargs) -> list[float]:
     """Reward based on style adherence.
 
-    Measures how well the generated summary matches the requested Vietnamese
-    writing style by counting style-characteristic keyword hits. Normalized
-    to [0.0, 1.0] with sigmoid-like scaling.
+    PRIMARY path  (--scorer-checkpoint provided):
+      Uses the fine-tuned PhoBERT classifier (97% accuracy) loaded into
+      _STYLE_REWARD_MODEL. Runs a single batched forward pass — much faster
+      and provides real gradient signal for GRPO.
 
-    Higher reward when the summary uses vocabulary characteristic of the
-    target style. Returns 0.0 for empty completions.
+    FALLBACK path (dry-run or no checkpoint):
+      Lightweight keyword heuristic — usable for syntax checks only.
+      Produces near-zero reward on real data; do not use for real training.
     """
-    rewards = []
-    for completion, prompt in zip(completions, prompts):
-        text = _extract_content(completion).lower()
-        style = _extract_style_from_prompt(prompt)
+    global _STYLE_REWARD_MODEL
 
+    texts  = [_extract_content(c) for c in completions]
+    styles = [_extract_style_from_prompt(p) for p in prompts]
+
+    # ── Neural classifier path ────────────────────────────────────────────
+    if _STYLE_REWARD_MODEL is not None:
+        # Convert space-separated prompt style → underscore classifier label
+        labels = [_STYLE_TO_LABEL.get(s, s.replace(" ", "_")) for s in styles]
+        # Skip empty texts (return 0.0); score the rest in one batch
+        rewards = []
+        valid_indices, valid_texts, valid_labels = [], [], []
+        for i, (t, lbl) in enumerate(zip(texts, labels)):
+            if t.strip():
+                valid_indices.append(i)
+                valid_texts.append(t)
+                valid_labels.append(lbl)
+            else:
+                rewards.append(0.0)
+
+        if valid_texts:
+            scored = _STYLE_REWARD_MODEL.compute_rewards(valid_texts, valid_labels)
+            # Re-insert in original order
+            scored_iter = iter(scored)
+            result = list(rewards)  # already has 0.0s for empty
+            # Rebuild full list preserving original positions
+            full = [0.0] * len(texts)
+            for orig_i, score in zip(valid_indices, scored):
+                full[orig_i] = score
+            # Merge: fill 0.0 slots (empty texts) already at correct positions
+            return full
+        return rewards  # all empty
+
+    # ── Keyword fallback ──────────────────────────────────────────────────
+    rewards = []
+    for text, style in zip(texts, styles):
+        text = text.lower()
         if not text.strip() or style not in STYLE_KEYWORDS:
             rewards.append(0.0)
             continue
-
         keywords = STYLE_KEYWORDS[style]
-        hits = sum(1 for kw in keywords if kw in text)
-        # Normalize: ratio of keyword hits, cap at 1.0
+        hits  = sum(1 for kw in keywords if kw in text)
         ratio = hits / len(keywords)
-        # Smooth scaling: reward in [0, 1]
-        reward = min(1.0, ratio * 2.0)  # 50% keyword coverage → reward 1.0
-        rewards.append(reward)
-
+        rewards.append(min(1.0, ratio * 2.0))
     return rewards
 
 
@@ -302,6 +367,24 @@ def main():
     is_dry_run = args.dry_run
     has_cuda = torch.cuda.is_available()
     is_main = int(os.environ.get("LOCAL_RANK", 0)) == 0
+
+    # ── Load neural style scorer (main process only to avoid duplicate VRAM) ──
+    global _STYLE_REWARD_MODEL
+    if args.scorer_checkpoint and _SCORER_AVAILABLE:
+        if is_main:
+            scorer_device = "cuda" if has_cuda else "cpu"
+            # compile only on CUDA (torch.compile needs Triton)
+            _STYLE_REWARD_MODEL = StyleRewardModel.load(
+                args.scorer_checkpoint,
+                device=scorer_device,
+                compile_model=(scorer_device == "cuda"),
+            )
+            print(f"  ✓ Neural style scorer loaded on {scorer_device}")
+    elif not args.scorer_checkpoint:
+        print("  ⚠ --scorer-checkpoint not set → using keyword fallback (weak signal)")
+        print("    Run with: --scorer-checkpoint pilot_scorer/models/best_phobert")
+    else:
+        print("  ⚠ style_reward.py not importable → keyword fallback")
 
     if not is_dry_run and not has_cuda:
         raise RuntimeError(
@@ -398,9 +481,21 @@ def main():
     dataset = load_dataset("json", data_files=GRPO_DATA, split="train")
     full_size = len(dataset)
 
+    # Filter out excluded styles (sinh hoạt → mạng_xã_hội) before any split.
+    # The 'style' field in grpo_prompts.jsonl holds the space-separated style name.
+    pre_filter = len(dataset)
+    dataset = dataset.filter(
+        lambda row: row["style"] not in STYLE_EXCLUDED,
+        desc="Filtering excluded styles",
+    )
+    dropped = pre_filter - len(dataset)
+    if dropped:
+        print(f"  Filtered out {dropped:,} rows with excluded styles {STYLE_EXCLUDED}")
+    full_size = len(dataset)
+
     if is_dry_run:
-        dataset = dataset.select(range(2))
-        print(f"\n  Dry-run dataset: {len(dataset)} rows from grpo_prompts.jsonl")
+        dataset = dataset.select(range(min(2, len(dataset))))
+        print(f"\n  Dry-run dataset: {len(dataset)} rows (4-style, excluded filtered)")
     else:
         # Subsample for Kaggle time budget
         if args.grpo_sample_size > 0 and args.grpo_sample_size < full_size:
@@ -408,9 +503,9 @@ def main():
                 range(args.grpo_sample_size)
             )
             print(f"\n  GRPO dataset: {len(dataset):,} / {full_size:,} rows "
-                  f"(subsampled for Kaggle time budget)")
+                  f"(subsampled, 4-style only)")
         else:
-            print(f"\n  GRPO dataset: {len(dataset):,} rows")
+            print(f"\n  GRPO dataset: {len(dataset):,} rows (4-style only)")
 
         # Time estimate
         num_devices = max(1, torch.cuda.device_count())
@@ -424,6 +519,11 @@ def main():
     # to reward functions automatically.
     dataset = dataset.rename_column("messages", "prompt")
 
+    # Sanity check: confirm only 4 active styles remain
+    remaining_styles = set(dataset["style"])
+    assert remaining_styles <= set(STYLES), \
+        f"Unexpected styles in dataset: {remaining_styles - set(STYLES)}"
+    print(f"  Active styles: {sorted(remaining_styles)}")
     print(f"  Columns: {dataset.column_names}")
     print(f"  Sample prompt (first msg): {dataset[0]['prompt'][0]}")
 

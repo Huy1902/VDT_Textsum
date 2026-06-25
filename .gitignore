@@ -5,3 +5,5 @@ data_splits/
 checkpoints/
 eval_results/
 wandb/
+pilot_scorer/__pycache__/
+pilot_scorer/models/

@@ -1,0 +1,92 @@
+{
+  "model": "vinai/phobert-base-v2",
+  "model_key": "phobert",
+  "timestamp": "2026-06-25T09:47:03.933232+00:00",
+  "seed": 42,
+  "epochs": 5,
+  "learning_rate": 2e-05,
+  "batch_size": 8,
+  "max_length": 256,
+  "best_epoch": 2,
+  "best_val_accuracy": 0.9842931937172775,
+  "test_accuracy": 0.9739583333333334,
+  "test_f1_macro": 0.9798011784984165,
+  "classification_report_test": "              precision    recall  f1-score   support\n\n     báo_chí       0.93      1.00      0.96        50\n  chính_luận       1.00      0.90      0.95        50\n  hành_chính       1.00      1.00      1.00        10\n    khoa_học       0.98      1.00      0.99        50\n mạng_xã_hội       1.00      1.00      1.00        32\n\n    accuracy                           0.97       192\n   macro avg       0.98      0.98      0.98       192\nweighted avg       0.98      0.97      0.97       192\n",
+  "confusion_matrix_test": [
+    [
+      50,
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      4,
+      45,
+      0,
+      1,
+      0
+    ],
+    [
+      0,
+      0,
+      10,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      50,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      32
+    ]
+  ],
+  "epoch_logs": [
+    {
+      "epoch": 1,
+      "train_loss": 0.9986,
+      "train_acc": 0.6869,
+      "val_loss": 0.3151,
+      "val_acc": 0.9529
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.2029,
+      "train_acc": 0.9621,
+      "val_loss": 0.0964,
+      "val_acc": 0.9843
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.0725,
+      "train_acc": 0.9876,
+      "val_loss": 0.1416,
+      "val_acc": 0.9634
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.0438,
+      "train_acc": 0.9935,
+      "val_loss": 0.1643,
+      "val_acc": 0.9529
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.0272,
+      "train_acc": 0.9967,
+      "val_loss": 0.1237,
+      "val_acc": 0.9738
+    }
+  ],
+  "total_params": 135002117,
+  "trainable_params": 135002117,
+  "warning_too_easy": true
+}
