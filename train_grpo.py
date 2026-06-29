@@ -39,8 +39,20 @@ Usage
 import os
 import re
 import sys
+import warnings
 import argparse
 import torch
+
+# Suppress the non-fatal "Tesla T4 does not support bfloat16 compilation natively"
+# UserWarning from torch._inductor. This fires because Qwen3's internal graph has
+# bf16 ops that the inductor catches even when we explicitly use fp16 for training.
+# The warning is informational only — the inductor already falls back gracefully.
+warnings.filterwarnings(
+    "ignore",
+    message=".*does not support bfloat16 compilation natively.*",
+    category=UserWarning,
+    module=r"torch.*",
+)
 
 from datasets import load_dataset
 from transformers import (
@@ -564,22 +576,42 @@ def main():
     training_args = GRPOConfig(
         output_dir=args.output_dir,
 
-        # GRPO-specific
+        # ── GRPO core ────────────────────────────────────────────────────────
         num_generations=num_generations,
-        max_completion_length=args.max_completion_length,  # Strict: 128 tokens
+        max_completion_length=args.max_completion_length,
 
+        # [SPEED] num_iterations=2 (μ in the GRPO paper):
+        #   Each expensive generation rollout is reused for 2 gradient update
+        #   passes instead of 1. This halves the number of generation calls
+        #   needed to reach the same number of gradient steps — the single
+        #   biggest throughput lever on T4 where generation dominates (~75% of
+        #   step time). Slight trade-off: slightly off-policy on the 2nd pass,
+        #   but epsilon clipping keeps it safe.
+        num_iterations=1 if is_dry_run else 2,
 
-        beta=args.beta,                                    # KL penalty: 0.04
-        loss_type="dr_grpo",  # Dr.GRPO: eliminates response-length bias
+        # [SPEED] temperature=0.7: narrower sampling → shorter avg completion
+        #   length → faster generation; also reduces degenerate long outputs.
+        temperature=0.7,
+
+        # [SPEED] static KV-cache: allocate once, reuse across decode steps.
+        #   Avoids repeated CUDA malloc/free per token on T4.
+        cache_implementation="static",
+
+        # [QUALITY] mask tokens beyond max_completion_length from loss so
+        #   truncated completions don't mislead the policy gradient.
+        mask_truncated_completions=True,
+
+        beta=args.beta,                        # KL penalty: 0.04
+        loss_type="dr_grpo",                   # Dr.GRPO: no length bias
 
         # Reward weights: [style, faithfulness, length]
         reward_weights=[0.4, 0.4, 0.2],
 
-        # Steps / epochs
+        # ── Steps / epochs ───────────────────────────────────────────────────
         num_train_epochs=1 if is_dry_run else args.num_train_epochs,
         max_steps=1 if is_dry_run else args.max_steps,
 
-        # Batch
+        # ── Batch ────────────────────────────────────────────────────────────
         per_device_train_batch_size=(
             1 if is_dry_run else args.per_device_train_batch_size
         ),
@@ -587,15 +619,15 @@ def main():
             1 if is_dry_run else args.gradient_accumulation_steps
         ),
 
-        # Optimizer
+        # ── Optimizer ────────────────────────────────────────────────────────
         optim="adamw_torch" if is_dry_run else "paged_adamw_8bit",
-        learning_rate=args.learning_rate,  # 5e-7
+        learning_rate=args.learning_rate,      # 5e-7
         warmup_ratio=args.warmup_ratio,
         weight_decay=0.01,
         lr_scheduler_type="cosine",
         max_grad_norm=0.3,
 
-        # Precision — use fp16 on T4 (bf16 not natively supported, triggers inductor warnings)
+        # ── Precision (fp16 on T4, bf16 on Ampere+) ──────────────────────────
         fp16=False if is_dry_run else (has_cuda and not supports_bf16),
         bf16=False if is_dry_run else (has_cuda and supports_bf16),
         gradient_checkpointing=False if is_dry_run else True,
@@ -603,18 +635,21 @@ def main():
             None if is_dry_run else {"use_reentrant": False}
         ),
 
-        # Logging / save
+        # ── Logging / save ────────────────────────────────────────────────────
         logging_strategy="steps",
         logging_steps=1 if is_dry_run else args.logging_steps,
         save_strategy="no" if is_dry_run else "steps",
         save_steps=None if is_dry_run else args.save_steps,
         save_total_limit=3,
-        log_completions=True,  # Log generated completions for inspection
+        # [SPEED] log_completions=False: serializing & logging the generated
+        #   text every step adds non-trivial overhead. Log only in dry-run for
+        #   pipeline verification; disable in full training for throughput.
+        log_completions=is_dry_run,
 
-        # Generation kwargs — disable thinking mode for Qwen3
+        # Generation kwargs — disable Qwen3 thinking mode (saves ~50 tokens/call)
         chat_template_kwargs={"enable_thinking": False},
 
-        # Misc
+        # ── Misc ─────────────────────────────────────────────────────────────
         seed=args.seed,
         report_to="none" if is_dry_run else "wandb",
         dataloader_num_workers=0 if is_dry_run else 2,
