@@ -168,10 +168,7 @@ def format_grpo_prompt(source_text: str, style: str) -> dict:
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    f"Bạn là trợ lý tóm tắt văn bản tiếng Việt. "
-                    f"Hãy tóm tắt văn bản sau theo phong cách: {style}."
-                ),
+                "content": "Bạn là trợ lý tóm tắt văn bản tiếng Việt. Hãy tóm tắt văn bản sau.",
             },
             {
                 "role": "user",

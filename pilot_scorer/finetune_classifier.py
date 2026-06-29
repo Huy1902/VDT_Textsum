@@ -186,14 +186,14 @@ def main():
 
     print(f"  Detected {NUM_LABELS} classes: {LABEL_NAMES}")
 
-    # Stratified split: 80% train / 10% val / 10% test
+    # Stratified split: 60% train / 10% val / 30% test
     labels_list = [r["label"] for r in all_records]
     train_data, temp_data = train_test_split(
-        all_records, test_size=0.20, random_state=SEED, stratify=labels_list
+        all_records, test_size=0.40, random_state=SEED, stratify=labels_list
     )
     temp_labels = [r["label"] for r in temp_data]
     val_data, test_data = train_test_split(
-        temp_data, test_size=0.50, random_state=SEED, stratify=temp_labels
+        temp_data, test_size=0.75, random_state=SEED, stratify=temp_labels
     )
 
     # Dry-run: slice to tiny balanced subset
