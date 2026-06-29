@@ -567,10 +567,7 @@ def main():
         # GRPO-specific
         num_generations=num_generations,
         max_completion_length=args.max_completion_length,  # Strict: 128 tokens
-        # Limit prompt tokens fed to the generation engine.
-        # Prompts were pre-truncated to 1024 tokens in prep_grpo_data.py; adding
-        # a hard cap here prevents OOM from unexpectedly long tokenized prompts.
-        max_prompt_length=1024,
+
 
         beta=args.beta,                                    # KL penalty: 0.04
         loss_type="dr_grpo",  # Dr.GRPO: eliminates response-length bias
