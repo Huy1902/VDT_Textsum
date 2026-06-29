@@ -3,9 +3,9 @@ style_reward.py — Optimized Style Reward Module for GRPO Training
 =================================================================
 Wraps the fine-tuned PhoBERT style classifier as a GRPO reward function.
 
-Key optimizations for H100:
-  • bf16 inference              — native H100 dtype
-  • torch.compile               — Triton kernel fusion
+Key optimizations:
+  • fp16/bf16 inference         — auto-detects GPU capability (bf16 on H100/A100, fp16 on T4)
+  • torch.compile               — Triton kernel fusion (skipped on T4 / non-bf16 GPUs)
   • torch.no_grad + autocast    — no gradient tracking, no FP32 overhead
   • Batched inference           — single forward pass per GRPO rollout batch
   • Cached tokenization         — reuse tokenizer, avoid repeated Python calls
@@ -83,6 +83,20 @@ class StyleRewardModel:
         self.config     = config or RewardConfig()
 
     @classmethod
+    def _gpu_supports_bf16(cls) -> bool:
+        """Return True only if the current CUDA device natively supports bfloat16.
+        Tesla T4 (SM 7.5 / Turing) does NOT; Ampere (SM 8.0+) and Hopper do.
+        """
+        if not torch.cuda.is_available():
+            return False
+        # torch.cuda.is_bf16_supported() was added in PyTorch 1.11
+        if hasattr(torch.cuda, "is_bf16_supported"):
+            return torch.cuda.is_bf16_supported()
+        # Fallback: check compute capability (SM 8.0 = Ampere)
+        major, _ = torch.cuda.get_device_capability()
+        return major >= 8
+
+    @classmethod
     def load(
         cls,
         checkpoint_path: str,
@@ -92,6 +106,7 @@ class StyleRewardModel:
     ) -> "StyleRewardModel":
         """
         Load from finetune_h100.py checkpoint.
+        Auto-detects GPU bf16 support and falls back to fp16 on T4.
         Auto-detects label list from dataset_manifest.json if available.
         """
         from transformers import AutoTokenizer, AutoModelForSequenceClassification
@@ -99,13 +114,19 @@ class StyleRewardModel:
         print(f"[StyleRewardModel] Loading from: {checkpoint_path}")
         tokenizer = AutoTokenizer.from_pretrained(checkpoint_path)
 
-        # Load in bf16 on CUDA (native H100 dtype)
+        # Auto-select dtype: bf16 on Ampere/Hopper, fp16 on T4/Turing
         if device == "cuda":
+            use_bf16 = cls._gpu_supports_bf16()
+            infer_dtype = torch.bfloat16 if use_bf16 else torch.float16
+            gpu_name = torch.cuda.get_device_name(0)
+            print(f"  GPU: {gpu_name} — using {'bf16' if use_bf16 else 'fp16'} inference")
             model = AutoModelForSequenceClassification.from_pretrained(
                 checkpoint_path,
-                torch_dtype=torch.bfloat16,
+                torch_dtype=infer_dtype,
             ).to(device)
         else:
+            use_bf16 = False
+            infer_dtype = torch.float32
             model = AutoModelForSequenceClassification.from_pretrained(
                 checkpoint_path
             ).to(device)
@@ -125,14 +146,21 @@ class StyleRewardModel:
             label_names = DEFAULT_LABELS
             print(f"  Labels (default): {label_names}")
 
-        # torch.compile: fuses CUDA kernels → 20-40% faster inference on H100
-        if compile_model and device == "cuda":
-            print("  Compiling reward model with torch.compile...")
+        # torch.compile: only on GPUs that support the required bf16 Triton path
+        # T4 (Turing) does not support bf16 compilation — skip to avoid warning spam
+        if compile_model and device == "cuda" and use_bf16:
+            print("  Compiling reward model with torch.compile (mode=reduce-overhead)...")
             model = torch.compile(model, mode="reduce-overhead")
             print("  ✓ Compiled")
+        elif compile_model and device == "cuda" and not use_bf16:
+            print("  Skipping torch.compile (GPU does not support bf16 — no Triton benefit on T4)")
 
-        print(f"  Device: {device}, dtype: {next(model.parameters()).dtype}")
-        return cls(model, tokenizer, label_names, device, config)
+        print(f"  Device: {device}, dtype: {infer_dtype}")
+        # Store infer_dtype for use in score_batch
+        instance = cls(model, tokenizer, label_names, device, config)
+        instance._infer_dtype = infer_dtype
+        instance._use_bf16 = use_bf16
+        return instance
 
     @torch.no_grad()
     def score_batch(self, texts: list[str]) -> torch.Tensor:
@@ -144,6 +172,9 @@ class StyleRewardModel:
         n       = len(texts)
         all_probs = []
 
+        # Determine autocast dtype — bf16 on Ampere+, fp16 on T4/Turing
+        amp_dtype = getattr(self, "_infer_dtype", torch.float16)
+
         for start in range(0, n, cfg.inference_batch_size):
             chunk = texts[start: start + cfg.inference_batch_size]
             enc   = self.tokenizer(
@@ -154,9 +185,11 @@ class StyleRewardModel:
                 return_tensors="pt",
             ).to(self.device, non_blocking=True)
 
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) \
-                    if self.device == "cuda" else torch.no_grad():
-                logits = self.model(**enc).logits   # (B, num_labels)
+            if self.device == "cuda":
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                    logits = self.model(**enc).logits   # (B, num_labels)
+            else:
+                logits = self.model(**enc).logits
 
             probs = F.softmax(logits.float(), dim=-1)  # float32 for precision
             all_probs.append(probs.cpu())

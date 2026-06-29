@@ -51,6 +51,20 @@ from transformers import (
 from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
 from trl import GRPOTrainer, GRPOConfig
 
+
+def _gpu_supports_bf16() -> bool:
+    """Return True only if the current CUDA device natively supports bfloat16.
+    Tesla T4 (SM 7.5 / Turing) does NOT — Ampere (SM 8.0+) and Hopper do.
+    Avoids the 'does not support bfloat16 compilation natively' UserWarning
+    in torch._inductor.
+    """
+    if not torch.cuda.is_available():
+        return False
+    if hasattr(torch.cuda, "is_bf16_supported"):
+        return torch.cuda.is_bf16_supported()
+    major, _ = torch.cuda.get_device_capability()
+    return major >= 8
+
 # Neural style scorer (pilot_scorer/style_reward.py)
 _SCORER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pilot_scorer")
 if _SCORER_DIR not in sys.path:
@@ -367,6 +381,9 @@ def main():
     is_dry_run = args.dry_run
     has_cuda = torch.cuda.is_available()
     is_main = int(os.environ.get("LOCAL_RANK", 0)) == 0
+    # Detect whether the GPU natively supports bf16 (T4 does NOT)
+    supports_bf16 = _gpu_supports_bf16()
+    compute_dtype = torch.float16  # always safe on T4; bf16 would trigger inductor warnings
 
     # ── Load neural style scorer (main process only to avoid duplicate VRAM) ──
     global _STYLE_REWARD_MODEL
@@ -447,10 +464,11 @@ def main():
             print(f"  ✓ Adapter merged into base model")
     else:
         # 4-bit NF4 quantization for Kaggle T4
+        # Use fp16 compute on T4 (bf16 is not natively supported — avoids inductor warnings)
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_compute_dtype=compute_dtype,  # fp16 on T4, bf16 on Ampere+
             bnb_4bit_use_double_quant=True,
         )
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -458,9 +476,9 @@ def main():
             model_name,
             quantization_config=bnb_config,
             device_map={"": local_rank},
-            torch_dtype=torch.float32,
+            torch_dtype=compute_dtype,       # fp16 on T4 to avoid bf16 inductor warnings
             trust_remote_code=True,
-            attn_implementation="eager",
+            attn_implementation="sdpa",      # T4 supports SDPA (faster than eager)
         )
         model = prepare_model_for_kbit_training(
             model, use_gradient_checkpointing=True
@@ -548,7 +566,11 @@ def main():
 
         # GRPO-specific
         num_generations=num_generations,
-        max_completion_length=args.max_completion_length,  # Strict: 150 tokens
+        max_completion_length=args.max_completion_length,  # Strict: 128 tokens
+        # Limit prompt tokens fed to the generation engine.
+        # Prompts were pre-truncated to 1024 tokens in prep_grpo_data.py; adding
+        # a hard cap here prevents OOM from unexpectedly long tokenized prompts.
+        max_prompt_length=1024,
 
         beta=args.beta,                                    # KL penalty: 0.04
         loss_type="dr_grpo",  # Dr.GRPO: eliminates response-length bias
@@ -576,9 +598,9 @@ def main():
         lr_scheduler_type="cosine",
         max_grad_norm=0.3,
 
-        # Precision
-        fp16=False if is_dry_run else (has_cuda and True),
-        bf16=False,
+        # Precision — use fp16 on T4 (bf16 not natively supported, triggers inductor warnings)
+        fp16=False if is_dry_run else (has_cuda and not supports_bf16),
+        bf16=False if is_dry_run else (has_cuda and supports_bf16),
         gradient_checkpointing=False if is_dry_run else True,
         gradient_checkpointing_kwargs=(
             None if is_dry_run else {"use_reentrant": False}
@@ -631,14 +653,15 @@ def main():
     )
 
     # Guard: recast any bf16 trainable params to fp32 for fp16 GradScaler
-    if has_cuda and not is_dry_run:
+    # Only needed when training in fp16 mode on T4 (not bf16 Ampere path)
+    if has_cuda and not is_dry_run and not supports_bf16:
         recast = []
         for name, param in trainer.model.named_parameters():
             if param.requires_grad and param.dtype == torch.bfloat16:
-                param.data = param.data.to(torch.float32)
+                param.data = param.data.to(torch.float16)
                 recast.append(name)
         if recast:
-            print(f"  Recast {len(recast)} bf16 params → fp32")
+            print(f"  Recast {len(recast)} bf16 params → fp16 (T4 does not support bf16)")
 
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
