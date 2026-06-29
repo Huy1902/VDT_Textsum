@@ -198,19 +198,67 @@ def generate_summaries(model, tokenizer, examples, max_new_tokens=256, max_input
     return predictions
 
 
-def compute_rouge(predictions, references):
-    """Compute ROUGE-1, ROUGE-2, ROUGE-L F1 scores."""
-    scorer = rouge_scorer.RougeScorer(
-        ["rouge1", "rouge2", "rougeL"], use_stemmer=False
-    )
+def compute_all_metrics(predictions, references):
+    """Compute ROUGE and 5 popular metrics: BLEU, CHRF, METEOR, BERTScore, and TER."""
+    results = {}
+    print("Computing metrics...")
 
-    scores = {"rouge1": [], "rouge2": [], "rougeL": []}
-    for pred, ref in zip(predictions, references):
-        score = scorer.score(ref, pred)
-        for key in scores:
-            scores[key].append(score[key].fmeasure)
+    # 1. ROUGE
+    from rouge_score import rouge_scorer
+    scorer = rouge_scorer.RougeScorer(['rouge1', 'rouge2', 'rougeL'], use_stemmer=True)
+    total_r1, total_r2, total_rl = 0.0, 0.0, 0.0
+    for ref, pred in zip(references, predictions):
+        scores = scorer.score(ref, pred)
+        total_r1 += scores['rouge1'].fmeasure
+        total_r2 += scores['rouge2'].fmeasure
+        total_rl += scores['rougeL'].fmeasure
+    
+    n = len(predictions)
+    results["rouge1"] = (total_r1 / n) * 100 if n > 0 else 0
+    results["rouge2"] = (total_r2 / n) * 100 if n > 0 else 0
+    results["rougeL"] = (total_rl / n) * 100 if n > 0 else 0
 
-    return {k: float(np.mean(v)) for k, v in scores.items()}
+    try:
+        import evaluate
+        # 2. BLEU
+        print("Computing BLEU...")
+        bleu = evaluate.load("bleu")
+        bleu_res = bleu.compute(predictions=predictions, references=references)
+        results["bleu"] = bleu_res["bleu"] * 100
+
+        # 3. CHRF
+        print("Computing CHRF...")
+        chrf = evaluate.load("chrf")
+        chrf_res = chrf.compute(predictions=predictions, references=references)
+        results["chrf"] = chrf_res["score"]
+
+        # 4. METEOR
+        print("Computing METEOR...")
+        meteor = evaluate.load("meteor")
+        meteor_res = meteor.compute(predictions=predictions, references=references)
+        results["meteor"] = meteor_res["meteor"] * 100
+
+        # 5. BERTScore
+        print("Computing BERTScore...")
+        bertscore = evaluate.load("bertscore")
+        bs_res = bertscore.compute(predictions=predictions, references=references, lang="vi")
+        results["bertscore_f1"] = (sum(bs_res["f1"]) / len(bs_res["f1"])) * 100
+        
+        # 6. TER (Translation Edit Rate)
+        print("Computing TER...")
+        ter = evaluate.load("ter")
+        ter_res = ter.compute(predictions=predictions, references=references)
+        results["ter"] = ter_res["score"]
+
+    except Exception as e:
+        print(f"Warning: Could not compute all additional metrics: {e}")
+        print("Please ensure `evaluate`, `bert_score`, `sacrebleu`, and `nltk` are installed.")
+
+    print("\n--- Final Metrics ---")
+    for k, v in results.items():
+        print(f"{k.upper()}: {v:.2f}")
+
+    return results
 
 
 def main():
@@ -281,22 +329,17 @@ def main():
         for ex in examples
     ]
 
-    rouge_scores = compute_rouge(predictions, references)
-    print(f"  ROUGE-1: {rouge_scores['rouge1']:.4f}")
-    print(f"  ROUGE-2: {rouge_scores['rouge2']:.4f}")
-    print(f"  ROUGE-L: {rouge_scores['rougeL']:.4f}\n")
+    computed_metrics = compute_all_metrics(predictions, references)
 
     # ── 3. Log to W&B ─────────────────────────
     metrics = {
         "perplexity": perplexity,
         "avg_loss": avg_loss,
-        "rouge1": rouge_scores["rouge1"],
-        "rouge2": rouge_scores["rouge2"],
-        "rougeL": rouge_scores["rougeL"],
         "num_samples": len(examples),
         "split": args.split,
         "run_type": run_type,
     }
+    metrics.update(computed_metrics)
     wandb.log(metrics)
     wandb.summary.update(metrics)
 
