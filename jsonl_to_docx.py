@@ -23,27 +23,41 @@ def jsonl_to_docx(input_file, output_file):
             document.add_heading(f'Sample {i + 1}', level=1)
             
             # Metadata
-            style = data.get('style', 'N/A')
+            style = data.get('origin_style', data.get('style', 'N/A'))
             domain = data.get('domain', 'N/A')
+            target_structure = data.get('target_structure', 'N/A')
             similarity = data.get('similarity', 'N/A')
             
-            if style != 'N/A' or domain != 'N/A':
-                p_meta = document.add_paragraph()
-                p_meta.add_run('Style: ').bold = True
-                p_meta.add_run(f'{style} | ')
-                p_meta.add_run('Domain: ').bold = True
-                p_meta.add_run(f'{domain} | ')
+            p_meta = document.add_paragraph()
+            p_meta.add_run('Style: ').bold = True
+            p_meta.add_run(f'{style} | ')
+            p_meta.add_run('Domain: ').bold = True
+            p_meta.add_run(f'{domain} | ')
+            p_meta.add_run('Structure: ').bold = True
+            p_meta.add_run(f'{target_structure} | ')
+            if isinstance(similarity, float):
+                p_meta.add_run('Similarity: ').bold = True
+                p_meta.add_run(f'{similarity:.4f}')
+            else:
                 p_meta.add_run('Similarity: ').bold = True
                 p_meta.add_run(f'{similarity}')
             
-            # Messages
-            messages = data.get('messages', [])
-            for msg in messages:
-                role = msg.get('role', 'unknown')
-                content = msg.get('content', '')
+            # Content
+            source_text = data.get('source_text', '')
+            key_sentences = data.get('key_sentences', '')
+            abstractive_summary = data.get('abstractive_summary', '')
+            
+            if source_text:
+                document.add_heading('Source Text', level=2)
+                document.add_paragraph(source_text)
                 
-                document.add_heading(role.capitalize(), level=2)
-                document.add_paragraph(content)
+            if key_sentences:
+                document.add_heading('Key Sentences (Extraction)', level=2)
+                document.add_paragraph(key_sentences)
+                
+            if abstractive_summary:
+                document.add_heading('Abstractive Summary', level=2)
+                document.add_paragraph(abstractive_summary)
                 
             document.add_page_break()
 

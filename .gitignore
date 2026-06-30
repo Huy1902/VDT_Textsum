@@ -13,3 +13,6 @@ sft_v2/
 sft_adapter/
 sft_v3
 grpo_adapter/
+master_data/abstractor_dataset
+master_data/extractor_dataset
+master_data/master_dataset.jsonl
