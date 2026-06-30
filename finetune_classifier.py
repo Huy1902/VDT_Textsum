@@ -123,22 +123,42 @@ class StyleDataset(Dataset):
 # Training / Evaluation loops
 # ──────────────────────────────────────────────────────────────────────
 
-def train_epoch(model, loader, optimizer, scheduler, device) -> tuple[float, float]:
+def train_epoch(model, loader, optimizer, scheduler, device, scaler=None, grad_accum: int = 1) -> tuple[float, float]:
     model.train()
     total_loss, correct, total = 0.0, 0, 0
 
-    for batch in loader:
+    optimizer.zero_grad()
+    for i, batch in enumerate(loader):
         batch = {k: v.to(device) for k, v in batch.items()}
-        outputs = model(**batch)
-        loss = outputs.loss
+        
+        if scaler is not None:
+            with torch.cuda.amp.autocast():
+                outputs = model(**batch)
+                loss = outputs.loss / grad_accum
+            scaler.scale(loss).backward()
+        else:
+            outputs = model(**batch)
+            loss = outputs.loss / grad_accum
+            loss.backward()
 
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad()
+        if (i + 1) % grad_accum == 0 or (i + 1) == len(loader):
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                scale_after = scaler.get_scale()
+                if scale_before <= scale_after:
+                    scheduler.step()
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                scheduler.step()
+                
+            optimizer.zero_grad()
 
-        total_loss += loss.item()
+        total_loss += loss.item() * grad_accum
         preds = outputs.logits.argmax(dim=-1)
         correct += (preds == batch["labels"]).sum().item()
         total   += len(batch["labels"])
@@ -176,7 +196,10 @@ def main():
     )
     parser.add_argument("--epochs",     type=int,   default=5,    help="Training epochs")
     parser.add_argument("--lr",         type=float, default=2e-5, help="Learning rate")
-    parser.add_argument("--batch-size", type=int,   default=16,   help="Batch size")
+    parser.add_argument("--batch-size", type=int,   default=8,    help="Batch size (reduced to 8 to avoid OOM)")
+    parser.add_argument("--grad-accum", type=int,   default=2,    help="Gradient accumulation steps")
+    parser.add_argument("--fp16",       action="store_true",      help="Use FP16 mixed precision")
+    parser.add_argument("--grad-ckpt",  action="store_true",      help="Enable gradient checkpointing to save VRAM")
     parser.add_argument("--max-length", type=int,   default=MAX_LENGTH,
                         help="Tokenizer max length (default 256)")
     parser.add_argument(
@@ -242,6 +265,9 @@ def main():
                     "epochs":      args.epochs,
                     "lr":          args.lr,
                     "batch_size":  args.batch_size,
+                    "grad_accum":  args.grad_accum,
+                    "fp16":        args.fp16,
+                    "grad_ckpt":   args.grad_ckpt,
                     "max_length":  args.max_length,
                     "num_labels":  NUM_LABELS,
                     "label_map":   LABEL_MAP,
@@ -304,6 +330,9 @@ def main():
         label2id={v: k for k, v in LABEL_MAP.items()},
     ).to(device)
 
+    if args.grad_ckpt:
+        model.gradient_checkpointing_enable()
+
     total_p     = sum(p.numel() for p in model.parameters())
     trainable_p = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"  Parameters — total: {total_p:,}  trainable: {trainable_p:,}")
@@ -330,9 +359,13 @@ def main():
     from transformers import get_linear_schedule_with_warmup
 
     optimizer    = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    total_steps  = len(train_loader) * args.epochs
+    
+    # Adjust total steps for gradient accumulation
+    total_steps  = (len(train_loader) // args.grad_accum) * args.epochs
     warmup_steps = max(1, total_steps // 10)
     scheduler    = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+
+    scaler = torch.cuda.amp.GradScaler() if (args.fp16 and device == "cuda") else None
 
     best_val_acc = 0.0
     best_epoch   = 0
@@ -340,7 +373,7 @@ def main():
     ckpt_path    = os.path.join(CKPT_DIR, f"best_{args.model}")
 
     for epoch in range(1, args.epochs + 1):
-        tr_loss, tr_acc = train_epoch(model, train_loader, optimizer, scheduler, device)
+        tr_loss, tr_acc = train_epoch(model, train_loader, optimizer, scheduler, device, scaler, args.grad_accum)
 
         if has_val:
             vl_loss, vl_preds, vl_true = eval_loop(model, val_loader, device)
