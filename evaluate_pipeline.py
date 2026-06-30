@@ -29,6 +29,8 @@ import warnings
 from collections import defaultdict
 from typing import Optional
 
+import wandb
+
 import torch
 from rouge_score import rouge_scorer as rouge_lib
 
@@ -180,6 +182,15 @@ def parse_args():
     p.add_argument("--metrics-file",     type=str,
                    default=os.path.join(BASE_DIR, "eval_results", "pipeline_metrics.json"),
                    help="Save aggregate metrics to JSON")
+
+    # W&B
+    p.add_argument("--wandb-project",    type=str, default="vdt-textsum-pipeline",
+                   help="W&B project name")
+    p.add_argument("--wandb-run-name",   type=str, default=None,
+                   help="W&B run name (auto-generated if not set)")
+    p.add_argument("--no-wandb",         action="store_true",
+                   help="Disable W&B logging")
+
     return p.parse_args()
 
 
@@ -189,6 +200,16 @@ def parse_args():
 
 def main():
     args = parse_args()
+
+    # ── W&B init ───────────────────────────────────────────────────────
+    run_name = args.wandb_run_name or "eval-pipeline"
+    if not args.no_wandb:
+        wandb.init(
+            project=args.wandb_project,
+            name=run_name,
+            config=vars(args),
+            tags=["eval", "pipeline", "classify-extract-abstract"],
+        )
 
     # ── Load master dataset & build val split ──────────────────────────
     print(f"Loading master dataset: {args.master_file}")
@@ -211,6 +232,8 @@ def main():
 
     if not val:
         print("ERROR: No valid val records found.")
+        if not args.no_wandb:
+            wandb.finish()
         return
 
     # ── Load pipeline ──────────────────────────────────────────────────
@@ -325,19 +348,25 @@ def main():
 
     # ── Save outputs ──────────────────────────────────────────────────
     metrics = {
-        "num_samples":        n,
-        "val_ratio":          args.val_ratio,
+        "num_samples":         n,
+        "val_ratio":           args.val_ratio,
         "classifier_accuracy": clf_acc,
-        "extractor_rouge1":   ext_avg["rouge1"],
-        "extractor_rouge2":   ext_avg["rouge2"],
-        "extractor_rougeL":   ext_avg["rougeL"],
-        "abstractor_rouge1":  abs_avg["rouge1"],
-        "abstractor_rouge2":  abs_avg["rouge2"],
-        "abstractor_rougeL":  abs_avg["rougeL"],
+        "extractor_rouge1":    ext_avg["rouge1"],
+        "extractor_rouge2":    ext_avg["rouge2"],
+        "extractor_rougeL":    ext_avg["rougeL"],
+        "abstractor_rouge1":   abs_avg["rouge1"],
+        "abstractor_rouge2":   abs_avg["rouge2"],
+        "abstractor_rougeL":   abs_avg["rougeL"],
     }
     if bleu   is not None: metrics["abstractor_bleu"]      = bleu
     if chrf   is not None: metrics["abstractor_chrf"]      = chrf
     if bscore is not None: metrics["abstractor_bertscore"] = bscore
+
+    # Per-style classifier accuracy as flat metrics for W&B
+    style_acc_metrics = {
+        f"clf_acc/{sk}": style_correct[sk] / style_total[sk] * 100
+        for sk in style_total
+    }
 
     os.makedirs(os.path.dirname(args.metrics_file), exist_ok=True)
     with open(args.metrics_file, "w", encoding="utf-8") as f:
@@ -350,6 +379,41 @@ def main():
             for s in per_sample:
                 f.write(json.dumps(s, ensure_ascii=False) + "\n")
         print(f"✅  Per-sample results → {args.output_file}")
+
+    # ── W&B logging ───────────────────────────────────────────────────
+    if not args.no_wandb:
+        # Log aggregate metrics
+        wandb_metrics = {**metrics, **style_acc_metrics}
+        wandb.log(wandb_metrics)
+        wandb.summary.update(wandb_metrics)
+
+        # Qualitative predictions table (up to 20 samples)
+        table = wandb.Table(
+            columns=[
+                "source (first 300)",
+                "gt_style", "pred_style", "clf_correct",
+                "gt_plan (first 200)",   "pred_plan (first 200)",
+                "gt_summary",            "pred_summary",
+                "ext_rouge1", "abs_rouge1",
+            ]
+        )
+        for s in per_sample[:20]:
+            table.add_data(
+                s["source_text"][:300],
+                s["gt_style_key"],
+                s["pred_style_key"],
+                "✓" if s["clf_correct"] else "✗",
+                s["gt_plan"][:200],
+                s["pred_plan"][:200],
+                s["gt_summary"],
+                s["pred_summary"],
+                round(s["ext_rouge1"], 2),
+                round(s["abs_rouge1"], 2),
+            )
+        wandb.log({"pipeline_predictions": table})
+
+        wandb.finish()
+        print("✅  W&B run finished.")
 
 
 if __name__ == "__main__":
