@@ -20,3 +20,5 @@ classifier_checkpoints/
 sharegpt_data/abstractor_natural/
 master_data/
 sft_style_data/
+.claude/CLAUDE.md
+acl_latex.tex

@@ -208,6 +208,7 @@ def main() -> None:
         torch_dtype=compute_dtype,
         trust_remote_code=True,
         attn_implementation="sdpa",
+        tie_word_embeddings=False,
     )
     model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
 
@@ -243,6 +244,28 @@ def main() -> None:
             new_kwargs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
             return new_args, new_kwargs
         unwrapped.model.rotary_emb.register_forward_pre_hook(_align_rotary_hook, with_kwargs=True)
+
+    # Fix for cache_position being on wrong device when using StaticCache and device_map="auto"
+    if hasattr(unwrapped, "model") and hasattr(unwrapped.model, "layers"):
+        for layer in unwrapped.model.layers:
+            def _align_layer_args_hook(module, args, kwargs):
+                device = next(module.parameters()).device
+                # Align cache_position
+                if "cache_position" in kwargs and isinstance(kwargs["cache_position"], torch.Tensor):
+                    kwargs["cache_position"] = kwargs["cache_position"].to(device)
+                if len(args) > 6 and isinstance(args[6], torch.Tensor):
+                    args = list(args)
+                    args[6] = args[6].to(device)
+                    args = tuple(args)
+                # Align position_ids
+                if "position_ids" in kwargs and isinstance(kwargs["position_ids"], torch.Tensor):
+                    kwargs["position_ids"] = kwargs["position_ids"].to(device)
+                if len(args) > 2 and isinstance(args[2], torch.Tensor):
+                    args = list(args)
+                    args[2] = args[2].to(device)
+                    args = tuple(args)
+                return args, kwargs
+            layer.register_forward_pre_hook(_align_layer_args_hook, with_kwargs=True)
 
     # ── Dataset ────────────────────────────────────────────────────────────────
     logger.info("Loading dataset from %s ...", args.dataset)
