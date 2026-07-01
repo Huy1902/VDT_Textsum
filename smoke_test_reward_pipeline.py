@@ -28,21 +28,22 @@ from reward_function import (
 # ---------------------------------------------------------------------------
 
 PLAN_TEXT_RAW = (
-    "Coteccons hợp tác với Lê Phong khởi công dự án The Emerald 68. "
-    "Dự án có tổng vốn đầu tư hơn 2.000 tỷ đồng, quy mô gần 8.000m2."
+    "Sáng ngày 15/12, tại tỉnh Bình Dương, Công ty Cổ phần Xây dựng Coteccons (HoSE: CTD) đã cùng với Chủ đầu tư là Tập đoàn Lê Phong tổ chức lễ khởi công dự án khu căn hộ cao cấp The Emerald 68. "
+    "Dự án The Emerald 68 tọa lạc tại vị trí đắc địa trên đại lộ Bình Dương, có tổng vốn đầu tư hơn 2.000 tỷ đồng. "
+    "Khu đất để xây dựng dự án có quy mô rộng gần 8.000m2, dự kiến sẽ cung cấp ra thị trường gần 800 căn hộ chất lượng cao. "
+    "Đây là dự án trọng điểm đánh dấu sự hợp tác chiến lược giữa Coteccons trong vai trò tổng thầu và Lê Phong, nhằm mang đến không gian sống đẳng cấp và tiện nghi cho cư dân."
 )
 
 TARGET_STRUCTURE = "inverted-pyramid"   # uses [Tiêu điểm], [Bối cảnh], [Chi tiết]
 TARGET_STYLE_IDX = 0                    # báo chí
 
 COMPLETIONS = [
-    # 0. Perfect — all tags, good coverage
+    # 0. Perfect — concise summary, right structure, high style score
     (
         "<summary>\n"
-        "[Tiêu điểm] Coteccons và Lê Phong vừa chính thức khởi công dự án The Emerald 68.\n"
-        "[Bối cảnh] Dự án đánh dấu sự hợp tác chiến lược giữa hai đơn vị lớn trong ngành.\n"
-        "[Chi tiết] The Emerald 68 có tổng vốn đầu tư lên đến 2.000 tỷ đồng, "
-        "được xây dựng trên khu đất rộng gần 8.000m2, hứa hẹn mang lại không gian sống đẳng cấp.\n"
+        "[Tiêu điểm] Coteccons và Lê Phong khởi công dự án căn hộ The Emerald 68 tại Bình Dương.\n"
+        "[Bối cảnh] Đây là dự án trọng điểm, đánh dấu sự hợp tác chiến lược giữa hai đơn vị lớn.\n"
+        "[Chi tiết] Dự án có tổng mức đầu tư hơn 2.000 tỷ đồng, được xây dựng trên diện tích gần 8.000m2.\n"
         "</summary>"
     ),
     # 1. Good structure, wrong style (low style prob)
@@ -53,12 +54,12 @@ COMPLETIONS = [
         "[Chi tiết] Có vốn 2k tỷ và 8k m2.\n"
         "</summary>"
     ),
-    # 2. Copy-pasted plan — compression penalty should apply
+    # 2. Copy-pasted plan — compression penalty should apply, poor abstractive style
     (
         "<summary>\n"
-        "[Tiêu điểm] Coteccons hợp tác với Lê Phong khởi công dự án The Emerald 68.\n"
-        "[Bối cảnh] Dự án có tổng vốn đầu tư hơn 2.000 tỷ đồng,\n"
-        "[Chi tiết] quy mô gần 8.000m2.\n"
+        "[Tiêu điểm] Sáng ngày 15/12, tại tỉnh Bình Dương, Công ty Cổ phần Xây dựng Coteccons (HoSE: CTD) đã cùng với Chủ đầu tư là Tập đoàn Lê Phong tổ chức lễ khởi công dự án khu căn hộ cao cấp The Emerald 68.\n"
+        "[Bối cảnh] Dự án The Emerald 68 tọa lạc tại vị trí đắc địa trên đại lộ Bình Dương, có tổng vốn đầu tư hơn 2.000 tỷ đồng.\n"
+        "[Chi tiết] Khu đất để xây dựng dự án có quy mô rộng gần 8.000m2, dự kiến sẽ cung cấp ra thị trường gần 800 căn hộ chất lượng cao. Đây là dự án trọng điểm đánh dấu sự hợp tác chiến lược giữa Coteccons trong vai trò tổng thầu và Lê Phong, nhằm mang đến không gian sống đẳng cấp và tiện nghi cho cư dân.\n"
         "</summary>"
     ),
     # 3. No wrapper tags, no structure — worst case
@@ -71,7 +72,7 @@ COMPLETIONS = [
 FAKE_PROBS = [
     np.array([0.90, 0.05, 0.03, 0.01, 0.01]),  # 0: great
     np.array([0.10, 0.80, 0.05, 0.03, 0.02]),  # 1: wrong style
-    np.array([0.85, 0.10, 0.02, 0.02, 0.01]),  # 2: good style
+    np.array([0.40, 0.30, 0.10, 0.10, 0.10]),  # 2: copy-paste (lacks abstractive news style)
     np.array([0.40, 0.30, 0.10, 0.10, 0.10]),  # 3: uncertain
     np.array([0.20, 0.20, 0.20, 0.20, 0.20]),  # 4: random
 ]

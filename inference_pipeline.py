@@ -321,7 +321,7 @@ def run_extractor(
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
 
     with torch.inference_mode():
         out_ids = model.generate(
@@ -368,7 +368,7 @@ def run_abstractor(
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
 
     with torch.inference_mode():
         out_ids = model.generate(

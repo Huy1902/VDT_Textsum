@@ -25,6 +25,7 @@ import re
 import json
 import argparse
 import warnings
+from collections import defaultdict
 from typing import Optional
 
 import wandb
