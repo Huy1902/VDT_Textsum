@@ -199,6 +199,28 @@ def try_chrf(preds: list[str], refs: list[str]) -> Optional[float]:
         return None
 
 
+def try_ter(preds: list[str], refs: list[str]) -> Optional[float]:
+    try:
+        import evaluate
+        ter = evaluate.load("ter")
+        res = ter.compute(predictions=preds, references=refs)
+        return res["score"]
+    except Exception as e:
+        warnings.warn(f"TER skipped: {e}")
+        return None
+
+
+def try_meteor(preds: list[str], refs: list[str]) -> Optional[float]:
+    try:
+        import evaluate
+        meteor = evaluate.load("meteor")
+        res = meteor.compute(predictions=preds, references=refs)
+        return res["meteor"] * 100
+    except Exception as e:
+        warnings.warn(f"METEOR skipped: {e}")
+        return None
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # CLI
 # ──────────────────────────────────────────────────────────────────────────────
@@ -354,6 +376,8 @@ def main():
     bleu    = try_bleu(pred_summaries, gt_summaries)
     chrf    = try_chrf(pred_summaries, gt_summaries)
     bscore  = try_bertscore(pred_summaries, gt_summaries)
+    ter     = try_ter(pred_summaries, gt_summaries)
+    meteor  = try_meteor(pred_summaries, gt_summaries)
 
     # Per-style classifier accuracy
     style_correct: dict[str, int] = defaultdict(int)
@@ -384,7 +408,9 @@ def main():
     print(f"    ROUGE-L   : {abs_avg['rougeL']:.2f}")
     if bleu   is not None: print(f"    BLEU      : {bleu:.2f}")
     if chrf   is not None: print(f"    chrF      : {chrf:.2f}")
+    if meteor is not None: print(f"    METEOR    : {meteor:.2f}")
     if bscore is not None: print(f"    BERTScore : {bscore:.2f}")
+    if ter    is not None: print(f"    TER       : {ter:.2f}")
     print(SEP)
 
     # ── Save outputs ──────────────────────────────────────────────────
@@ -394,13 +420,15 @@ def main():
         "extractor_rouge1":    ext_avg["rouge1"],
         "extractor_rouge2":    ext_avg["rouge2"],
         "extractor_rougeL":    ext_avg["rougeL"],
-        "abstractor_rouge1":   abs_avg["rouge1"],
-        "abstractor_rouge2":   abs_avg["rouge2"],
-        "abstractor_rougeL":   abs_avg["rougeL"],
+        "rouge1":   abs_avg["rouge1"],
+        "rouge2":   abs_avg["rouge2"],
+        "rougeL":   abs_avg["rougeL"],
     }
-    if bleu   is not None: metrics["abstractor_bleu"]      = bleu
-    if chrf   is not None: metrics["abstractor_chrf"]      = chrf
-    if bscore is not None: metrics["abstractor_bertscore"] = bscore
+    if bleu   is not None: metrics["bleu"]      = bleu
+    if chrf   is not None: metrics["chrf"]      = chrf
+    if meteor is not None: metrics["meteor"]    = meteor
+    if bscore is not None: metrics["bertscore_f1"] = bscore
+    if ter    is not None: metrics["ter"] = ter
 
     # Per-style classifier accuracy as flat metrics for W&B
     style_acc_metrics = {
