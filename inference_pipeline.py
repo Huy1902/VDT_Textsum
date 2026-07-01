@@ -240,7 +240,7 @@ def load_classifier(path: str, device: str):
 def load_causal_lm(path: str, device: str, load_in_4bit: bool = False):
     """Load a merged Qwen3 causal LM.  Returns (model, tokenizer)."""
     print(f"  [CausalLM]   Loading from: {path}")
-    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, use_fast=False)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"   # for generation

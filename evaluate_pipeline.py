@@ -47,9 +47,7 @@ from inference_pipeline import (
 # ──────────────────────────────────────────────────────────────────────────────
 
 BASE_DIR            = os.path.dirname(os.path.abspath(__file__))
-MASTER_DATA_DIR     = os.path.join(BASE_DIR, "master_data")
-EXTRACTOR_VAL_JSONL = os.path.join(MASTER_DATA_DIR, "extractor_dataset", "val.jsonl")
-ABSTRACTOR_VAL_JSONL= os.path.join(MASTER_DATA_DIR, "abstractor_dataset", "val.jsonl")
+TEST_FILE           = os.path.join(BASE_DIR, "sft_style_data", "sft_test.jsonl")
 
 # Must match split_master_dataset.py
 STYLE_LABEL_MAP: dict[str, int] = {
@@ -74,72 +72,40 @@ _ID_TO_STYLE_KEY = _LABEL_TO_STYLE_KEY   # {0: "báo_chí", …}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Data loading — pre-split val sets (no overlap with train)
+# Data loading — test set (sft_test.jsonl)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _read_jsonl(path: str) -> list[dict]:
+def load_sft_test(path: str = TEST_FILE) -> list[dict]:
+    """Load the pre-split test set that was produced by prep_data.py.
+    
+    This ensures we evaluate the multi-stage pipeline on the exact same
+    dataset as the single-pass SFT models (evaluation.py).
+    """
     records = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if line:
-                records.append(json.loads(line))
-    return records
-
-
-def _parse_extractor_record(rec: dict) -> dict:
-    """Extract source_text, style_key, and key_sentences from an extractor messages record."""
-    user_content = next(m["content"] for m in rec["messages"] if m["role"] == "user")
-    assistant_content = next(m["content"] for m in rec["messages"] if m["role"] == "assistant")
-
-    # Parse style from first line: "[Văn phong: Khoa học]"
-    style_viet = ""
-    m = re.search(r"\[Văn phong:\s*(.+?)\]", user_content)
-    if m:
-        style_viet = m.group(1).strip()
-    style_key = _VIET_STYLE_TO_KEY.get(style_viet, style_viet.lower().replace(" ", "_"))
-
-    # Parse source_text: everything after "Văn bản gốc:\n"
-    src_match = re.search(r"Văn bản gốc:\n(.+)", user_content, re.DOTALL)
-    source_text = src_match.group(1).strip() if src_match else user_content
-
-    # key_sentences: the full assistant output (includes structure tag + <plan>)
-    key_sentences = assistant_content.strip()
-
-    return {"source_text": source_text, "style_key": style_key, "key_sentences": key_sentences}
-
-
-def _parse_abstractor_record(rec: dict) -> str:
-    """Return the abstractive_summary (assistant content) from an abstractor messages record."""
-    content = next(m["content"] for m in rec["messages"] if m["role"] == "assistant")
-    return content.strip()
-
-
-def load_val_from_datasets(
-    extractor_val: str = EXTRACTOR_VAL_JSONL,
-    abstractor_val: str = ABSTRACTOR_VAL_JSONL,
-) -> list[dict]:
-    """Load the pre-split val sets that were produced by split_master_dataset.py.
-
-    These files are guaranteed to contain NO overlap with the corresponding
-    train.jsonl files, so there is zero data-leakage risk.
-    The extractor and abstractor val files are aligned row-by-row (same records,
-    same order), so we zip them to recover all four GT fields.
-    """
-    ext_recs = _read_jsonl(extractor_val)
-    abs_recs = _read_jsonl(abstractor_val)
-
-    if len(ext_recs) != len(abs_recs):
-        warnings.warn(
-            f"Record count mismatch: extractor val has {len(ext_recs)}, "
-            f"abstractor val has {len(abs_recs)}. Using min."
-        )
-
-    records = []
-    for ext, abs_ in zip(ext_recs, abs_recs):
-        row = _parse_extractor_record(ext)
-        row["abstractive_summary"] = _parse_abstractor_record(abs_)
-        records.append(row)
+            if not line: continue
+            rec = json.loads(line)
+            
+            user = next((m["content"] for m in rec["messages"] if m["role"] == "user"), "")
+            asst = next((m["content"] for m in rec["messages"] if m["role"] == "assistant"), "")
+            
+            src_match = re.search(r"Văn bản gốc:\n(.*)", user, re.DOTALL)
+            source_text = src_match.group(1).strip() if src_match else user
+            
+            plan_match = re.search(r"<plan>(.*?)</plan>", asst, re.DOTALL)
+            gt_plan = plan_match.group(1).strip() if plan_match else ""
+            
+            summ_match = re.search(r"<summary>(.*?)</summary>", asst, re.DOTALL)
+            gt_summary = summ_match.group(1).strip() if summ_match else ""
+            
+            records.append({
+                "source_text": source_text,
+                "style_key": rec["style"],
+                "key_sentences": gt_plan,
+                "abstractive_summary": gt_summary
+            })
     return records
 
 
@@ -229,10 +195,8 @@ def parse_args():
     p = argparse.ArgumentParser(
         description="End-to-end evaluation of Classify → Extract → Abstract pipeline"
     )
-    p.add_argument("--extractor-val",   type=str, default=EXTRACTOR_VAL_JSONL,
-                   help="Pre-split extractor val.jsonl (no train overlap)")
-    p.add_argument("--abstractor-val",  type=str, default=ABSTRACTOR_VAL_JSONL,
-                   help="Pre-split abstractor val.jsonl (no train overlap)")
+    p.add_argument("--test-file",   type=str, default=TEST_FILE,
+                   help="Test dataset (default: sft_style_data/sft_test.jsonl)")
     p.add_argument("--num-samples",      type=int, default=-1,
                    help="Max val samples to evaluate (-1 = all)")
     p.add_argument("--seed",             type=int, default=42)
@@ -244,6 +208,8 @@ def parse_args():
 
     p.add_argument("--device",           type=str, default=None)
     p.add_argument("--load-in-4bit",     action="store_true")
+    p.add_argument("--naturalize",       action="store_true", default=True,
+                   help="Evaluate on naturalized summary (default: True)")
 
     p.add_argument("--output-file",      type=str, default=None,
                    help="Save per-sample results to JSONL")
@@ -279,14 +245,10 @@ def main():
             tags=["eval", "pipeline", "classify-extract-abstract"],
         )
 
-    # ── Load pre-split val sets (zero train-overlap) ───────────────────
-    print(f"Loading val sets:")
-    print(f"  Extractor : {args.extractor_val}")
-    print(f"  Abstractor: {args.abstractor_val}")
-    val = load_val_from_datasets(
-        extractor_val  = args.extractor_val,
-        abstractor_val = args.abstractor_val,
-    )
+    # ── Load test set ──────────────────────────────────────────────────
+    print(f"Loading test set:")
+    print(f"  File : {args.test_file}")
+    val = load_sft_test(args.test_file)
     print(f"  Loaded     : {len(val)} records")
 
     if args.num_samples > 0:
@@ -306,6 +268,7 @@ def main():
         abstractor_path = args.abstractor_path,
         device          = args.device,
         load_in_4bit    = args.load_in_4bit,
+        naturalize      = args.naturalize,
     )
 
     # ── Per-sample evaluation ──────────────────────────────────────────
@@ -325,6 +288,16 @@ def main():
         print(f"  [{i+1:3d}/{len(val)}] style={gt_style_key}", end=" ", flush=True)
 
         result = pipeline(source_text, verbose=False)
+
+        if i == 0:
+            print("\n" + "="*60)
+            print(" SAMPLE GENERATION PREVIEW (Naturalized Check)")
+            print("="*60)
+            print("--- SOURCE TEXT (truncated) ---")
+            print(source_text[:300] + "...\n")
+            print("--- PREDICTED SUMMARY (result['summary']) ---")
+            print(result["summary"] + "\n")
+            print("="*60 + "\n")
 
         # ── Classifier accuracy ────────────────────────────────────────
         pred_style_key = result["style_key"]
