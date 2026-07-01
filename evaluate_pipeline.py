@@ -23,10 +23,8 @@ Usage:
 import os
 import re
 import json
-import random
 import argparse
 import warnings
-from collections import defaultdict
 from typing import Optional
 
 import wandb
@@ -47,8 +45,10 @@ from inference_pipeline import (
 # Config
 # ──────────────────────────────────────────────────────────────────────────────
 
-BASE_DIR      = os.path.dirname(os.path.abspath(__file__))
-MASTER_JSONL  = os.path.join(BASE_DIR, "master_data", "master_dataset.jsonl")
+BASE_DIR            = os.path.dirname(os.path.abspath(__file__))
+MASTER_DATA_DIR     = os.path.join(BASE_DIR, "master_data")
+EXTRACTOR_VAL_JSONL = os.path.join(MASTER_DATA_DIR, "extractor_dataset", "val.jsonl")
+ABSTRACTOR_VAL_JSONL= os.path.join(MASTER_DATA_DIR, "abstractor_dataset", "val.jsonl")
 
 # Must match split_master_dataset.py
 STYLE_LABEL_MAP: dict[str, int] = {
@@ -59,15 +59,24 @@ STYLE_LABEL_MAP: dict[str, int] = {
     "sinh_hoạt":  4,
 }
 
+# Vietnamese style label → style_key normalisation (display → key)
+_VIET_STYLE_TO_KEY = {
+    "Báo chí":    "báo_chí",
+    "Chính luận": "chính_luận",
+    "Khoa học":   "khoa_học",
+    "Hành chính": "hành_chính",
+    "Sinh hoạt":  "sinh_hoạt",
+}
+
 # Inverse: label_id → style_key (built from inference_pipeline.py's map)
 _ID_TO_STYLE_KEY = _LABEL_TO_STYLE_KEY   # {0: "báo_chí", …}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Data loading & stratified val split
+# Data loading — pre-split val sets (no overlap with train)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def load_master(path: str) -> list[dict]:
+def _read_jsonl(path: str) -> list[dict]:
     records = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
@@ -77,25 +86,60 @@ def load_master(path: str) -> list[dict]:
     return records
 
 
-def stratified_val_split(
-    records: list[dict],
-    val_ratio: float = 0.10,
-    seed: int = 42,
+def _parse_extractor_record(rec: dict) -> dict:
+    """Extract source_text, style_key, and key_sentences from an extractor messages record."""
+    user_content = next(m["content"] for m in rec["messages"] if m["role"] == "user")
+    assistant_content = next(m["content"] for m in rec["messages"] if m["role"] == "assistant")
+
+    # Parse style from first line: "[Văn phong: Khoa học]"
+    style_viet = ""
+    m = re.search(r"\[Văn phong:\s*(.+?)\]", user_content)
+    if m:
+        style_viet = m.group(1).strip()
+    style_key = _VIET_STYLE_TO_KEY.get(style_viet, style_viet.lower().replace(" ", "_"))
+
+    # Parse source_text: everything after "Văn bản gốc:\n"
+    src_match = re.search(r"Văn bản gốc:\n(.+)", user_content, re.DOTALL)
+    source_text = src_match.group(1).strip() if src_match else user_content
+
+    # key_sentences: the full assistant output (includes structure tag + <plan>)
+    key_sentences = assistant_content.strip()
+
+    return {"source_text": source_text, "style_key": style_key, "key_sentences": key_sentences}
+
+
+def _parse_abstractor_record(rec: dict) -> str:
+    """Return the abstractive_summary (assistant content) from an abstractor messages record."""
+    content = next(m["content"] for m in rec["messages"] if m["role"] == "assistant")
+    return content.strip()
+
+
+def load_val_from_datasets(
+    extractor_val: str = EXTRACTOR_VAL_JSONL,
+    abstractor_val: str = ABSTRACTOR_VAL_JSONL,
 ) -> list[dict]:
-    """Return the val subset using the same stratified logic as split_master_dataset.py."""
-    rng = random.Random(seed)
-    buckets: dict[str, list] = defaultdict(list)
-    for rec in records:
-        buckets[rec.get("style_key", "unknown")].append(rec)
+    """Load the pre-split val sets that were produced by split_master_dataset.py.
 
-    val = []
-    for items in buckets.values():
-        rng.shuffle(items)
-        n_val = max(1, round(len(items) * val_ratio)) if len(items) >= 2 else 0
-        val.extend(items[:n_val])
+    These files are guaranteed to contain NO overlap with the corresponding
+    train.jsonl files, so there is zero data-leakage risk.
+    The extractor and abstractor val files are aligned row-by-row (same records,
+    same order), so we zip them to recover all four GT fields.
+    """
+    ext_recs = _read_jsonl(extractor_val)
+    abs_recs = _read_jsonl(abstractor_val)
 
-    rng.shuffle(val)
-    return val
+    if len(ext_recs) != len(abs_recs):
+        warnings.warn(
+            f"Record count mismatch: extractor val has {len(ext_recs)}, "
+            f"abstractor val has {len(abs_recs)}. Using min."
+        )
+
+    records = []
+    for ext, abs_ in zip(ext_recs, abs_recs):
+        row = _parse_extractor_record(ext)
+        row["abstractive_summary"] = _parse_abstractor_record(abs_)
+        records.append(row)
+    return records
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -162,9 +206,10 @@ def parse_args():
     p = argparse.ArgumentParser(
         description="End-to-end evaluation of Classify → Extract → Abstract pipeline"
     )
-    p.add_argument("--master-file",      type=str, default=MASTER_JSONL)
-    p.add_argument("--val-ratio",        type=float, default=0.10,
-                   help="Val fraction (default: 0.10, same as split_master_dataset.py)")
+    p.add_argument("--extractor-val",   type=str, default=EXTRACTOR_VAL_JSONL,
+                   help="Pre-split extractor val.jsonl (no train overlap)")
+    p.add_argument("--abstractor-val",  type=str, default=ABSTRACTOR_VAL_JSONL,
+                   help="Pre-split abstractor val.jsonl (no train overlap)")
     p.add_argument("--num-samples",      type=int, default=-1,
                    help="Max val samples to evaluate (-1 = all)")
     p.add_argument("--seed",             type=int, default=42)
@@ -184,7 +229,7 @@ def parse_args():
                    help="Save aggregate metrics to JSON")
 
     # W&B
-    p.add_argument("--wandb-project",    type=str, default="vdt-textsum-pipeline",
+    p.add_argument("--wandb-project",    type=str, default="vdt-textsum-sft",
                    help="W&B project name")
     p.add_argument("--wandb-run-name",   type=str, default=None,
                    help="W&B run name (auto-generated if not set)")
@@ -211,24 +256,19 @@ def main():
             tags=["eval", "pipeline", "classify-extract-abstract"],
         )
 
-    # ── Load master dataset & build val split ──────────────────────────
-    print(f"Loading master dataset: {args.master_file}")
-    master = load_master(args.master_file)
-    print(f"  Total records: {len(master)}")
-
-    val = stratified_val_split(master, val_ratio=args.val_ratio, seed=args.seed)
-    print(f"  Val records  : {len(val)}  (val_ratio={args.val_ratio})")
-
-    # Filter records that have all required GT fields
-    val = [
-        r for r in val
-        if r.get("source_text") and r.get("key_sentences") and r.get("abstractive_summary")
-    ]
-    print(f"  After filter : {len(val)}  (all GT fields present)")
+    # ── Load pre-split val sets (zero train-overlap) ───────────────────
+    print(f"Loading val sets:")
+    print(f"  Extractor : {args.extractor_val}")
+    print(f"  Abstractor: {args.abstractor_val}")
+    val = load_val_from_datasets(
+        extractor_val  = args.extractor_val,
+        abstractor_val = args.abstractor_val,
+    )
+    print(f"  Loaded     : {len(val)} records")
 
     if args.num_samples > 0:
         val = val[:args.num_samples]
-        print(f"  Capped at    : {len(val)}")
+        print(f"  Capped at  : {len(val)}")
 
     if not val:
         print("ERROR: No valid val records found.")

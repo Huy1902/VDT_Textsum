@@ -23,6 +23,7 @@ nltk
 openai
 sentence-transformers
 tenacity
+underthesea
 python-dotenv
 pandas
 tqdm
