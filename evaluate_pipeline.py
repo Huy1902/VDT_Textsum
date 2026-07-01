@@ -390,7 +390,6 @@ def main():
     # ── Save outputs ──────────────────────────────────────────────────
     metrics = {
         "num_samples":         n,
-        "val_ratio":           args.val_ratio,
         "classifier_accuracy": clf_acc,
         "extractor_rouge1":    ext_avg["rouge1"],
         "extractor_rouge2":    ext_avg["rouge2"],
