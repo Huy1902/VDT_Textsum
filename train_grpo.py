@@ -245,26 +245,23 @@ def main() -> None:
             return new_args, new_kwargs
         unwrapped.model.rotary_emb.register_forward_pre_hook(_align_rotary_hook, with_kwargs=True)
 
-    # Fix for cache_position being on wrong device when using StaticCache and device_map="auto"
+    # Fix for inputs (cache_position, attention_mask, etc.) being on wrong device when using device_map="auto"
     if hasattr(unwrapped, "model") and hasattr(unwrapped.model, "layers"):
+        def _move_to_device(obj, device):
+            if isinstance(obj, torch.Tensor):
+                return obj.to(device)
+            elif isinstance(obj, dict):
+                return {k: _move_to_device(v, device) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [_move_to_device(v, device) for v in obj]
+            elif isinstance(obj, tuple):
+                return tuple(_move_to_device(v, device) for v in obj)
+            return obj
+
         for layer in unwrapped.model.layers:
             def _align_layer_args_hook(module, args, kwargs):
                 device = next(module.parameters()).device
-                # Align cache_position
-                if "cache_position" in kwargs and isinstance(kwargs["cache_position"], torch.Tensor):
-                    kwargs["cache_position"] = kwargs["cache_position"].to(device)
-                if len(args) > 6 and isinstance(args[6], torch.Tensor):
-                    args = list(args)
-                    args[6] = args[6].to(device)
-                    args = tuple(args)
-                # Align position_ids
-                if "position_ids" in kwargs and isinstance(kwargs["position_ids"], torch.Tensor):
-                    kwargs["position_ids"] = kwargs["position_ids"].to(device)
-                if len(args) > 2 and isinstance(args[2], torch.Tensor):
-                    args = list(args)
-                    args[2] = args[2].to(device)
-                    args = tuple(args)
-                return args, kwargs
+                return _move_to_device(args, device), _move_to_device(kwargs, device)
             layer.register_forward_pre_hook(_align_layer_args_hook, with_kwargs=True)
 
     # ── Dataset ────────────────────────────────────────────────────────────────
