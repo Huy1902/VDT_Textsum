@@ -233,6 +233,17 @@ def main() -> None:
         return new_args, kwargs
     model.get_input_embeddings().register_forward_pre_hook(_align_device_hook, with_kwargs=True)
 
+    # Similar fix for position_ids in rotary_emb which bypasses accelerate hooks
+    # PeftModel -> base_model -> model (Qwen3ForCausalLM) -> model (Qwen3Model) -> rotary_emb
+    unwrapped = model.base_model.model if hasattr(model, "base_model") else model
+    if hasattr(unwrapped, "model") and hasattr(unwrapped.model, "rotary_emb"):
+        def _align_rotary_hook(module, args, kwargs):
+            device = module.inv_freq.device
+            new_args = tuple(a.to(device) if isinstance(a, torch.Tensor) else a for a in args)
+            new_kwargs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
+            return new_args, new_kwargs
+        unwrapped.model.rotary_emb.register_forward_pre_hook(_align_rotary_hook, with_kwargs=True)
+
     # ── Dataset ────────────────────────────────────────────────────────────────
     logger.info("Loading dataset from %s ...", args.dataset)
     if not os.path.exists(args.dataset):
