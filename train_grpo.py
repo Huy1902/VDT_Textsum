@@ -226,6 +226,13 @@ def main() -> None:
         )
     model.config.use_cache = False
 
+    # Fix device mismatch during generation when device_map="auto" splits the model
+    # across GPUs and embed_tokens is not on the same device as input_ids.
+    def _align_device_hook(module, args, kwargs):
+        new_args = tuple(a.to(module.weight.device) if isinstance(a, torch.Tensor) else a for a in args)
+        return new_args, kwargs
+    model.get_input_embeddings().register_forward_pre_hook(_align_device_hook, with_kwargs=True)
+
     # ── Dataset ────────────────────────────────────────────────────────────────
     logger.info("Loading dataset from %s ...", args.dataset)
     if not os.path.exists(args.dataset):
