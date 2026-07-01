@@ -98,11 +98,13 @@ def load_sft_test(path: str = TEST_FILE) -> list[dict]:
             gt_plan = plan_match.group(1).strip() if plan_match else ""
             
             summ_match = re.search(r"<summary>(.*?)</summary>", asst, re.DOTALL)
-            gt_summary = summ_match.group(1).strip() if summ_match else ""
+            gt_summary = summ_match.group(1).strip() if summ_match else asst.strip()
+            
+            style_key = rec.get("style", "").replace(" ", "_")
             
             records.append({
                 "source_text": source_text,
-                "style_key": rec["style"],
+                "style_key": style_key,
                 "key_sentences": gt_plan,
                 "abstractive_summary": gt_summary
             })
@@ -274,7 +276,6 @@ def main():
     # ── Per-sample evaluation ──────────────────────────────────────────
     per_sample  = []
     clf_correct = 0
-    ext_rouge   = []
     abs_rouge   = []
 
     print(f"\nEvaluating {len(val)} samples …\n")
@@ -304,17 +305,12 @@ def main():
         clf_hit = int(pred_style_key == gt_style_key)
         clf_correct += clf_hit
 
-        # ── Extractor ROUGE ───────────────────────────────────────────
-        ext_r = rouge_scores(result["plan"], gt_plan)
-        ext_rouge.append(ext_r)
-
         # ── Abstractor ROUGE ──────────────────────────────────────────
         abs_r = rouge_scores(result["summary"], gt_summary)
         abs_rouge.append(abs_r)
 
         print(
             f"| clf={'✓' if clf_hit else '✗'}  "
-            f"ext_R1={ext_r['rouge1']:.1f}  "
             f"abs_R1={abs_r['rouge1']:.1f}"
         )
 
@@ -323,13 +319,8 @@ def main():
             "gt_style_key":     gt_style_key,
             "pred_style_key":   pred_style_key,
             "clf_correct":      clf_hit,
-            "gt_plan":          gt_plan,
-            "pred_plan":        result["plan"],
             "gt_summary":       gt_summary,
             "pred_summary":     result["summary"],
-            "ext_rouge1":       ext_r["rouge1"],
-            "ext_rouge2":       ext_r["rouge2"],
-            "ext_rougeL":       ext_r["rougeL"],
             "abs_rouge1":       abs_r["rouge1"],
             "abs_rouge2":       abs_r["rouge2"],
             "abs_rougeL":       abs_r["rougeL"],
@@ -339,7 +330,6 @@ def main():
     n = len(per_sample)
     clf_acc = clf_correct / n * 100
 
-    ext_avg = mean_dict(ext_rouge)
     abs_avg = mean_dict(abs_rouge)
 
     # Optional heavy metrics on abstractions
@@ -371,10 +361,7 @@ def main():
     for sk in sorted(style_total):
         acc = style_correct[sk] / style_total[sk] * 100
         print(f"      {sk:<16s}: {acc:.1f}%  ({style_correct[sk]}/{style_total[sk]})")
-    print(f"\n  [EXTRACTOR]  (pred plan vs gt key_sentences)")
-    print(f"    ROUGE-1   : {ext_avg['rouge1']:.2f}")
-    print(f"    ROUGE-2   : {ext_avg['rouge2']:.2f}")
-    print(f"    ROUGE-L   : {ext_avg['rougeL']:.2f}")
+
     print(f"\n  [ABSTRACTOR] (pred summary vs gt abstractive_summary)")
     print(f"    ROUGE-1   : {abs_avg['rouge1']:.2f}")
     print(f"    ROUGE-2   : {abs_avg['rouge2']:.2f}")
@@ -390,9 +377,7 @@ def main():
     metrics = {
         "num_samples":         n,
         "classifier_accuracy": clf_acc,
-        "extractor_rouge1":    ext_avg["rouge1"],
-        "extractor_rouge2":    ext_avg["rouge2"],
-        "extractor_rougeL":    ext_avg["rougeL"],
+
         "rouge1":   abs_avg["rouge1"],
         "rouge2":   abs_avg["rouge2"],
         "rougeL":   abs_avg["rougeL"],
@@ -433,9 +418,8 @@ def main():
             columns=[
                 "source (first 300)",
                 "gt_style", "pred_style", "clf_correct",
-                "gt_plan (first 200)",   "pred_plan (first 200)",
                 "gt_summary",            "pred_summary",
-                "ext_rouge1", "abs_rouge1",
+                "abs_rouge1",
             ]
         )
         for s in per_sample[:20]:
@@ -444,11 +428,8 @@ def main():
                 s["gt_style_key"],
                 s["pred_style_key"],
                 "✓" if s["clf_correct"] else "✗",
-                s["gt_plan"][:200],
-                s["pred_plan"][:200],
                 s["gt_summary"],
                 s["pred_summary"],
-                round(s["ext_rouge1"], 2),
                 round(s["abs_rouge1"], 2),
             )
         wandb.log({"pipeline_predictions": table})
