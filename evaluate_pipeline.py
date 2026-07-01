@@ -47,7 +47,7 @@ from inference_pipeline import (
 # ──────────────────────────────────────────────────────────────────────────────
 
 BASE_DIR            = os.path.dirname(os.path.abspath(__file__))
-TEST_FILE           = os.path.join(BASE_DIR, "sft_style_data", "sft_test.jsonl")
+TEST_FILE           = os.path.join(BASE_DIR, "sft_style_data", "sft_test_natural.jsonl")
 
 # Must match split_master_dataset.py
 STYLE_LABEL_MAP: dict[str, int] = {

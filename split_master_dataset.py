@@ -69,15 +69,34 @@ ABSTRACTOR_SYSTEM = (
 # Record Formatters
 # ──────────────────────────────────────────────────────────────────────
 
-def make_classifier_record(rec: dict) -> dict | None:
-    """{"text": source_text, "label": int}"""
+def make_classifier_record(rec: dict) -> list[dict]:
+    """{"text": text, "label": int} for both source_text and abstractive_summary"""
     label = LABEL_MAP.get(rec.get("style_key", ""))
     if label is None:
-        return None
-    return {
-        "text":  rec["source_text"],
-        "label": label,
-    }
+        return []
+    
+    records = []
+    if "source_text" in rec and rec["source_text"].strip():
+        records.append({
+            "text":  rec["source_text"],
+            "label": label,
+        })
+    if "abstractive_summary" in rec and rec["abstractive_summary"].strip():
+        # Clean up the structural tags from the summary to train on natural text
+        # similar to what the model will output during GRPO evaluation
+        summary = rec["abstractive_summary"]
+        import re
+        inner = re.search(r"<summary>(.*?)</summary>", summary, re.DOTALL)
+        if inner:
+            summary = inner.group(1)
+        # Strip [Label]: markers
+        summary = re.sub(r"^\[[^\]]+\]\s*:?\s*", "", summary, flags=re.MULTILINE).strip()
+        if summary:
+            records.append({
+                "text": summary,
+                "label": label,
+            })
+    return records
 
 
 def make_extractor_record(rec: dict) -> dict | None:
@@ -264,7 +283,9 @@ def main():
     print("\n" + "=" * 60)
     print("Dataset 1: Classifier  (text → integer label)")
     print("=" * 60)
-    clf_records = [r for r in (make_classifier_record(m) for m in master) if r]
+    clf_records = []
+    for m in master:
+        clf_records.extend(make_classifier_record(m))
     clf_train, clf_val = stratified_split(
         clf_records,
         key_fn=lambda r: r["label"],

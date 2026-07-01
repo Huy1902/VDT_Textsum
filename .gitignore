@@ -13,11 +13,10 @@ sft_v2/
 sft_adapter/
 sft_v3
 grpo_adapter/
-master_data/abstractor_dataset
-master_data/extractor_dataset
-master_data/master_dataset.jsonl
 abstractor/
 extractor/
 classifier_reports/
 classifier_checkpoints/
 sharegpt_data/abstractor_natural/
+master_data/
+sft_style_data/

@@ -401,7 +401,9 @@ class GRPORewardAdapter:
 # Convenience: StepCounterCallback (fallback if trainer_state unavailable)
 # ---------------------------------------------------------------------------
 
-class StepCounterCallback:
+from transformers import TrainerCallback
+
+class StepCounterCallback(TrainerCallback):
     """
     A minimal TrainerCallback that exposes the current global_step via a
     shared mutable counter.  Used as a fallback ONLY if TRL stops injecting
