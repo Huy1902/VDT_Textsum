@@ -20,3 +20,4 @@ abstractor/
 extractor/
 classifier_reports/
 classifier_checkpoints/
+sharegpt_data/abstractor_natural/

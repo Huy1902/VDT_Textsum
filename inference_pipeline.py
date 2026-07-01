@@ -238,9 +238,38 @@ def load_classifier(path: str, device: str):
 
 
 def load_causal_lm(path: str, device: str, load_in_4bit: bool = False):
-    """Load a merged Qwen3 causal LM.  Returns (model, tokenizer)."""
+    """Load a Qwen causal LM (either full model or LoRA adapter). Returns (model, tokenizer)."""
+    import os
+    import json
+    
     print(f"  [CausalLM]   Loading from: {path}")
-    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, use_fast=False)
+    
+    adapter_config_path = os.path.join(path, "adapter_config.json")
+    is_adapter = os.path.exists(adapter_config_path)
+    
+    if is_adapter:
+        with open(adapter_config_path, "r", encoding="utf-8") as f:
+            adapter_config = json.load(f)
+        base_model_path = adapter_config.get("base_model_name_or_path")
+        if not base_model_path:
+            raise ValueError(f"Could not find base_model_name_or_path in {adapter_config_path}")
+            
+        if not os.path.exists(base_model_path) and base_model_path.startswith("/"):
+            parts = base_model_path.rstrip("/").split("/")
+            if len(parts) >= 2:
+                fallback_repo = f"{parts[-2]}/{parts[-1]}"
+                print(f"  [CausalLM]   Base model path {base_model_path} not found. Falling back to repo: {fallback_repo}")
+                base_model_path = fallback_repo
+                
+        print(f"  [CausalLM]   Detected adapter. Loading base model: {base_model_path}")
+        model_path = base_model_path
+        # Use adapter's tokenizer if saved, else base model's
+        tokenizer_path = path if os.path.exists(os.path.join(path, "tokenizer_config.json")) else base_model_path
+    else:
+        model_path = path
+        tokenizer_path = path
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True, use_fast=False)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"   # for generation
@@ -253,7 +282,14 @@ def load_causal_lm(path: str, device: str, load_in_4bit: bool = False):
         kwargs["torch_dtype"] = torch.float16 if device == "cuda" else torch.float32
         kwargs["device_map"]  = device
 
-    model = AutoModelForCausalLM.from_pretrained(path, **kwargs)
+    model = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
+    
+    if is_adapter:
+        from peft import PeftModel
+        print(f"  [CausalLM]   Merging adapter from: {path}")
+        model = PeftModel.from_pretrained(model, path)
+        model = model.merge_and_unload()
+
     model.eval()
     return model, tokenizer
 
