@@ -274,12 +274,14 @@ def load_causal_lm(path: str, device: str, load_in_4bit: bool = False):
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"   # for generation
 
-    kwargs: dict = {"trust_remote_code": True, "attn_implementation": "eager"}
+    kwargs: dict = {"trust_remote_code": True}
     if load_in_4bit and device == "cuda":
         kwargs["quantization_config"] = _bnb_config()
         kwargs["device_map"]          = "auto"
     else:
-        kwargs["torch_dtype"] = torch.float16 if device == "cuda" else torch.float32
+        # Use 'auto' to let transformers choose bfloat16/float16 based on the model's config
+        # This prevents NaN loss/probabilities caused by forced float16 downcasting.
+        kwargs["torch_dtype"] = "auto" if device == "cuda" else torch.float32
         kwargs["device_map"]  = device
 
     model = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
