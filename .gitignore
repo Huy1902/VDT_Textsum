@@ -23,3 +23,8 @@ sft_style_data/
 .claude/CLAUDE.md
 acl_latex.tex
 CLAUDE.md
+main.aux
+main.bbl
+main.log
+main.blg
+main.out
