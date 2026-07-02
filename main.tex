@@ -98,18 +98,8 @@ Our system processes an input document through three sequential stages, as illus
 
 \begin{figure}[t]
 \centering
-\fbox{\parbox{0.9\columnwidth}{
-\centering
-\textbf{Stage 1: Classifier} \\
-Source text $\rightarrow$ Style label + Structure tag \\
-$\downarrow$ \\
-\textbf{Stage 2: Extractor} \\
-Source text + Style $\rightarrow$ $[$Cấu trúc: ...$]$ + Key sentences \\
-$\downarrow$ \\
-\textbf{Stage 3: Abstractor} \\
-Source text + Style + Structure + Plan $\rightarrow$ $<$summary$>$...$<$/summary$>$
-}}
-\caption{Three-stage pipeline for style-controllable Vietnamese summarization. Each stage is a separately fine-tuned model.}
+\includegraphics[width=0.48\textwidth]{figure/pipeline.png}
+\caption{Three-stage pipeline for style-controllable Vietnamese summarization. The Classifier assigns a style label from the raw input; the Extractor consumes the style label and produces the structure tag together with key sentences; the Abstractor consumes the structure and key sentences (optionally refined via GRPO) to produce either annotated or natural-language output.}
 \label{fig:pipeline}
 \end{figure}
 
@@ -157,7 +147,14 @@ We train two variants. The \textbf{annotated version} outputs structurally-tagge
 \subsection{Training Data Generation}
 \label{sec:data_generation}
 
-A major challenge is the absence of Vietnamese summarization datasets with style and structure annotations. We address this through an oracle teacher pipeline using Qwen3-32B accessed via the FPT Cloud API.
+A major challenge is the absence of Vietnamese summarization datasets with style and structure annotations. We address this through an oracle teacher pipeline using Qwen3-32B accessed via the FPT Cloud API. Figure~\ref{fig:data_processing} summarizes the full data-generation and splitting workflow.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figure/data_processing.png}
+\caption{Data processing pipeline. Raw documents from four domain-specific source datasets (ViMs, legal, functional, and social) are assigned a style label, then either summarized by Qwen3-32B or paired with human-written summaries. The resulting fully-summarized records are filtered by cosine-similarity faithfulness and split into the Classifier, Extractor, and Abstractor task-specific datasets, which in turn feed SFT of the corresponding stage and the GRPO reward computation, culminating in pipeline validation on natural-language output.}
+\label{fig:data_processing}
+\end{figure*}
 
 \paragraph{Source data.} We collect raw Vietnamese texts from four domain-specific datasets, each naturally associated with a particular writing style: news articles (Báo chí), legal documents (Hành chính), scientific texts (Khoa học), political essay (Chính luận) and social media posts (Sinh hoạt). Each source text is assigned its ground-truth style label based on the dataset of origin, ensuring label reliability without manual annotation.
 
@@ -212,7 +209,7 @@ where the default weights are $w_s = 0.25$, $w_y = 0.30$, $w_f = 0.30$, $w_m = 0
 
 A key challenge in multi-component reward optimization is reward hacking, where the policy discovers shortcuts that maximize one component at the expense of others. Early in training, completions often fail all structural requirements simultaneously, producing zero-variance groups where the advantage is undefined.
 
-We address this with a curriculum scheduler that linearly ramps the structure weight from a warmup value of 0.70 down to its final target of 0.25 over the first $K$ training steps (default $K = 500$). The freed weight is redistributed proportionally to style, faithfulness, and format according to their final-target ratios. This ensures that early training focuses on learning structural compliance, which provides the strongest learning signal when the model's outputs are largely unstructured.
+We address this with a curriculum scheduler that linearly ramps the structure weight from a warmup value of 0.70 down to its final target of 0.25 over the first $K$ training steps (default $K = 500$). The freed weight is redistributed proportionally to style, faithfulness, and format according to their final-target ratios. This ensures that early training focuses on learning structural compliance, which provides the strongest learning signal when the model's outputs are largely unstructured. Figure~\ref{fig:grpo_reward} shows the resulting training reward trajectory, which climbs steadily and without collapse across the 500 GRPO steps.
 
 \subsubsection{Group Advantage Computation}
 
@@ -342,7 +339,14 @@ We compare the full pipeline against the Qwen3-0.6B base model. The base model a
 
 All reward components are scaled to known ranges: $r_{\text{struct}} \in [0, 1]$, $r_{\text{style}} \in [0, 1]$, $r_{\text{faith}} \in [0, 1]$, and $r_{\text{format}} \in [-1, 0]$. The curriculum scheduler ensures structure reward dominates early training (weight 0.70 at step 0) and gradually transitions to the balanced final weights.
 
-Early in training, many groups have near-zero reward variance because all completions fail structure equally. The curriculum warmup reduces this by providing a stronger gradient signal from the structure component first.
+Early in training, many groups have near-zero reward variance because all completions fail structure equally. The curriculum warmup reduces this by providing a stronger gradient signal from the structure component first. Figure~\ref{fig:grpo_reward} shows that, in practice, the mean training reward rises from around 0.031 to nearly 0.049 over 500 steps, with the steepest gains occurring after the structure-weight warmup begins ramping down, indicating that the policy is increasingly able to satisfy the style and faithfulness components once structural compliance is established.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.48\textwidth]{figure/grpo_reward.png}
+\caption{Mean training reward over GRPO steps for the composite curriculum reward. The reward increases steadily across the 500 training steps without collapsing, indicating that the curriculum scheduler successfully avoids the zero-variance degenerate groups that would otherwise destabilize early training.}
+\label{fig:grpo_reward}
+\end{figure}
 
 \subsubsection{Vietnamese Word Segmentation Impact}
 
