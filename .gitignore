@@ -28,3 +28,6 @@ main.bbl
 main.log
 main.blg
 main.out
+main.fdb_latexmk
+main.fls
+info.md

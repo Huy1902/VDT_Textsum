@@ -31,7 +31,25 @@
 \begin{document}
 \maketitle
 \begin{abstract}
-Abstractive text summarization in low-resource languages like Vietnamese remains challenging due to the scarcity of annotated data and specialized models. Moreover, existing approaches produce generic summaries that ignore the stylistic and structural conventions of different document genres. We propose a decomposed three-stage pipeline---Classify, Extract, Abstract---that enables style-controllable summarization for Vietnamese text. In the first stage, a fine-tuned XLM-RoBERTa classifier identifies the writing style of the input document. The second stage employs a fine-tuned Qwen3-0.6B extractor that, conditioned on the predicted style, selects key sentences and determines an appropriate rhetorical structure. The third stage uses a fine-tuned Qwen3-0.6B abstractor to generate a structurally-tagged abstractive summary guided by both the style and the extracted plan. To train this pipeline, we construct a master dataset of 3,227 examples using Qwen3-32B as an oracle teacher with a cosine-similarity faithfulness filter. We further align the abstractor with Group Relative Policy Optimization (GRPO) using a novel composite reward function that combines structure adherence, style consistency, faithfulness to the extracted plan, and format compliance, with a curriculum scheduler that prevents reward hacking early in training. Experiments show that our pipeline achieves a ROUGE-1 of 51.43 and BERTScore F1 of 71.56, substantially outperforming the Qwen3-0.6B base model (R-1: 35.32, BERT F1: 60.89) and matching the performance of models 2.5$\times$ its size. The GRPO-aligned abstractor further improves structural adherence and style consistency over SFT-only training.
+Abstractive text summarization in low-resource languages like Vietnamese remains challenging due to the scarcity of annotated data and specialized models. 
+Moreover, existing approaches produce generic summaries that ignore the stylistic and 
+structural conventions of different document genres. We propose a decomposed 
+three-stage pipeline---Classify, Extract, Abstract---that enables style-controllable 
+summarization for Vietnamese text. In the first stage, a fine-tuned
+classifier identifies the writing style of the input document. The second stage employs
+a fine-tuned extractor that, conditioned on the predicted style, selects key sentences
+and determines an appropriate structure. The third stage uses a fine-tuned
+abstractor to generate an abstractive summary guided by both the style and the extracted
+plan, trained in two variants: an annotated version that produces structurally-tagged
+output for controllability, and a natural version that produces fluent prose.
+To train this pipeline, we construct a master dataset using Qwen3-32B
+as an oracle teacher with a cosine-similarity faithfulness filter combined with human-written summaries. 
+We further align the abstractor with Group Relative Policy Optimization (GRPO) using
+a novel composite reward function that combines structure adherence, style consistency,
+faithfulness to the extracted plan, and format compliance, with a curriculum scheduler that
+prevents reward hacking early in training. Experiments show that our pipeline outperforms the base model 
+and matches the performance of instruct-tuned models. The GRPO-aligned abstractor further
+improves structural adherence and style consistency over SFT-only training.
 \end{abstract}
 
 \section{Introduction}
@@ -51,10 +69,10 @@ To further improve the abstractor's ability to produce structurally and stylisti
 
 Our contributions are as follows:
 \begin{enumerate}
-    \item A \textbf{decomposed three-stage pipeline} (Classify $\rightarrow$ Extract $\rightarrow$ Abstract) for style-controllable Vietnamese summarization, where each stage is a specialized lightweight model.
+    \item A \textbf{decomposed three-stage pipeline} (Classify $\rightarrow$ Extract $\rightarrow$ Abstract) for style-controllable Vietnamese summarization, where each stage is a specialized lightweight model, with the abstractor trained in both annotated (structurally-tagged) and natural (fluent prose) variants.
     \item A \textbf{master dataset} of 3,227 Vietnamese documents with style labels, structural annotations, and both extractive and abstractive references, generated via an oracle teacher with faithfulness filtering.
     \item A \textbf{composite curriculum reward function} for GRPO alignment that jointly optimizes structure, style, faithfulness, and format, with curriculum scheduling to prevent early reward hacking.
-    \item Empirical results demonstrating that our pipeline with a 0.6B-parameter model matches or exceeds the performance of 1.5B-parameter baselines, achieving ROUGE-1 of 51.43 and BERTScore F1 of 71.56.
+    \item Empirical results demonstrating that our pipeline outperforms base models and matches instruct-tuned models 2.5$\times$ its size.
 \end{enumerate}
 
 \section{Related Work}
@@ -64,7 +82,7 @@ Our contributions are as follows:
 Early work on Vietnamese summarization focused on extractive methods. The VNDS corpus \citep{nguyen2019vnds} provided a benchmark for single-document news summarization, while ViMs \citep{tran2020vims} introduced multi-document summarization for Vietnamese news clusters. The VLSP 2022 AbMuSu shared task \citep{nguyen2022vlsp} advanced abstractive multi-document summarization. More recently, WikiLingua \citep{ladhak-wiki-2020} provided Vietnamese subsets for cross-lingual summarization. However, all these resources focus on news-style text and lack style or structure annotations. Our work fills this gap by introducing a multi-genre dataset with explicit style and structure labels.
 
 \subsection{Controllable Text Summarization}
-Controllable summarization allows users to specify attributes of the generated summary. \citet{see2019controllable} introduced CTRLsum, which uses control codes to guide generation. \citet{krause2020gedi} proposed GeDi, which uses a generative discriminator to steer output attributes. \citet{chan2021controllable} developed a prefix-tuning approach for multi-attribute control. These methods primarily operate on English and control simple attributes like length or topic. Our approach is distinguished by its focus on \textit{genre-specific rhetorical structure} as a control signal, which is particularly important for formal Vietnamese documents where structural conventions are rigid.
+Controllable summarization allows users to specify attributes of the generated summary. \citet{see2019controllable} introduced CTRLsum, which uses control codes to guide generation. \citet{krause2020gedi} proposed GeDi, which uses a generative discriminator to steer output attributes. \citet{chan2021controllable} developed a prefix-tuning approach for multi-attribute control. These methods primarily operate on English and control simple attributes like length or topic. Our approach focuses on \textit{genre-specific rhetorical structure} as a control signal, which is important for Vietnamese documents where structural conventions are rigid.
 
 \subsection{Reinforcement Learning for Summarization}
 Reinforcement learning from human feedback (RLHF) has been widely adopted for aligning LLMs with human preferences \citep{ouyang2022instructgpt}. Direct Preference Optimization (DPO) \citep{rafailov2024dpo} simplifies this by treating the alignment problem as a classification task. Group Relative Policy Optimization (GRPO) \citep{shao2024deepseekmath} eliminates the need for a separate reward model by computing advantages from group-level reward statistics. For summarization specifically, \citet{stiennon2020learning} demonstrated that RLHF significantly improves summary quality. Our work extends GRPO to the controllable summarization setting with a composite reward that captures multiple quality dimensions simultaneously.
@@ -82,13 +100,13 @@ Our system processes an input document through three sequential stages, as illus
 \centering
 \fbox{\parbox{0.9\columnwidth}{
 \centering
-\textbf{Stage 1: Classifier} (XLM-RoBERTa) \\
+\textbf{Stage 1: Classifier} \\
 Source text $\rightarrow$ Style label + Structure tag \\
 $\downarrow$ \\
-\textbf{Stage 2: Extractor} (Qwen3-0.6B) \\
+\textbf{Stage 2: Extractor} \\
 Source text + Style $\rightarrow$ $[$Cấu trúc: ...$]$ + Key sentences \\
 $\downarrow$ \\
-\textbf{Stage 3: Abstractor} (Qwen3-0.6B) \\
+\textbf{Stage 3: Abstractor} \\
 Source text + Style + Structure + Plan $\rightarrow$ $<$summary$>$...$<$/summary$>$
 }}
 \caption{Three-stage pipeline for style-controllable Vietnamese summarization. Each stage is a separately fine-tuned model.}
@@ -100,7 +118,7 @@ Source text + Style + Structure + Plan $\rightarrow$ $<$summary$>$...$<$/summary
 
 The first stage classifies the input document into one of five Vietnamese writing styles, each associated with a distinct rhetorical structure:
 
-\begin{table}[h]
+\begin{table*}[h]
 \centering
 \small
 \begin{tabular}{lll}
@@ -109,43 +127,43 @@ The first stage classifies the input document into one of five Vietnamese writin
 \midrule
 Báo chí (Journalism) & Inverted pyramid & Tiêu điểm, Bối cảnh, Chi tiết \\
 Chính luận (Editorial) & Premise-Argument-Conclusion & Luận điểm, Luận cứ, Luận kết \\
-Khoa học (Scientific) & Problem-Method-Result & --- \\
-Hành chính (Administrative) & Directive-formal & --- \\
-Sinh hoạt (Social media) & Chronological-narrative & --- \\
+Khoa học (Scientific) & Problem-Analysis-Conclusion & Vấn đề, Phân tích, Kết luận \\
+Hành chính (Administrative) & Basis-Resolution-Execution & Căn cứ, Quyết nghị, Thi hành \\
+Sinh hoạt (Social media) & Situation-Development-Consequence & Tình huống, Diễn biến, Hệ quả \\
 \bottomrule
 \end{tabular}
 \caption{Five Vietnamese writing styles and their associated rhetorical structures.}
 \label{tab:styles}
-\end{table}
+\end{table*}
 
-We fine-tune XLM-RoBERTa-base \citep{conneau2020xlmr} as a 5-class sequence classifier. The model takes the source text as input and outputs a probability distribution over the five style classes. The predicted style label determines both the display name (e.g., ``Báo chí'') used as a conditioning signal for the extractor, and the internal style key (e.g., ``báo\_chí'') used for structure lookup.
+We fine-tune a pre-trained multilingual encoder \citep{conneau2020xlmr} as a 5-class sequence classifier. The model takes the source text as input and outputs a probability distribution over the five style classes. The predicted style label provides the display name (e.g., ``Báo chí'') for the extractor and the internal key (e.g., ``báo\_chí'') for structure lookup.
 
 \subsection{Stage 2: Structure-Aware Extraction}
 \label{sec:extractor}
 
 Given the source text and the predicted style label, the extractor performs two tasks simultaneously: (1) determining the appropriate rhetorical structure for the document, and (2) extracting 2--3 key sentences that capture the most important information.
 
-The extractor is a fine-tuned Qwen3-0.6B model trained with QLoRA \citep{dettmers2024qlora} using 4-bit NF4 quantization. It receives a structured prompt containing a system instruction, the style hint in brackets, and the source text. The model is trained to output the structure tag as the first line of its response (e.g., ``[Cấu trúc: inverted-pyramid]''), followed by the extracted key sentences wrapped in a $<$plan$>$ block.
+The extractor is a fine-tuned language model trained with LoRA \citep{hu2022lora}. It receives a structured prompt with a system instruction, the style hint, and the source text. The model outputs the structure tag as the first line (e.g., ``[Cấu trúc: inverted-pyramid]''), followed by key sentences wrapped in a $<$plan$>$ block.
 
-This design is notable because the extractor \textit{learns} to predict the structure tag from the style-conditioned input, rather than relying on a heuristic rule. During inference, the structure tag is parsed directly from the model's output, eliminating the need for hand-crafted structure assignment rules.
+The extractor \textit{learns} to predict the structure tag from the style-conditioned input, rather than relying on a heuristic rule. During inference, the tag is parsed directly from the model's output.
 
 \subsection{Stage 3: Structured Abstractive Summarization}
 \label{sec:abstractor}
 
-The abstractor takes the source text, the style label, the predicted structure, and the extracted plan as input, and generates a structurally-tagged abstractive summary. Like the extractor, it is a fine-tuned Qwen3-0.6B model, but trained with DoRA \citep{liu2024dora} (weight-decomposed LoRA) for improved quality.
+The abstractor takes the source text, style label, predicted structure, and extracted plan as input, and generates an abstractive summary. Like the extractor, it is a fine-tuned language model trained with LoRA.
 
-The abstractor's output follows a specific format: each section of the summary is prefixed with a structural annotation label (e.g., ``[Tiêu điểm]:'' for the focal point in an inverted-pyramid structure), and the entire summary is wrapped in $<$summary$>$ tags. This structured output serves two purposes: (1) it makes the summary's rhetorical structure explicit and verifiable, and (2) it enables the GRPO reward function to evaluate structural adherence during alignment training.
-
-For end-user consumption, the structural labels can be stripped via a naturalization function that removes bracket tags and merges the remaining sentences into fluent prose.
+We train two variants. The \textbf{annotated version} outputs structurally-tagged summaries: each section is prefixed with a label (e.g., ``[Tiêu điểm]:''), and the whole summary is wrapped in $<$summary$>$ tags. This makes the rhetorical structure explicit and enables the GRPO reward function to evaluate structural adherence. The \textbf{natural version} produces fluent prose without structural tags. It is trained on data where the annotated output is post-processed to strip labels. During evaluation, the annotated version's output is similarly post-processed for fair comparison.
 
 \subsection{Training Data Generation}
 \label{sec:data_generation}
 
 A major challenge is the absence of Vietnamese summarization datasets with style and structure annotations. We address this through an oracle teacher pipeline using Qwen3-32B accessed via the FPT Cloud API.
 
-\paragraph{Source data.} We collect raw Vietnamese texts from six publicly available datasets spanning diverse domains: Vietnews (150K news articles), WikiLingua (19K instructional articles), ViMs (300 multi-document news clusters), VLSP (600 multi-document entries), Legal100 (100 legal documents), and Medical150 (150 medical documents).
+\paragraph{Source data.} We collect raw Vietnamese texts from four domain-specific datasets, each naturally associated with a particular writing style: news articles (Báo chí), legal documents (Hành chính), scientific texts (Khoa học), political essay (Chính luận) and social media posts (Sinh hoạt). Each source text is assigned its ground-truth style label based on the dataset of origin, ensuring label reliability without manual annotation.
 
-\paragraph{Oracle teacher pipeline.} For each source text, we construct a structured prompt specifying the target style and its associated structural sequence. Qwen3-32B generates both the extracted key sentences ($<$plan$>$ block) and the structurally-tagged abstractive summary ($<$summary$>$ block) in a single call. We apply a cosine-similarity faithfulness filter (threshold $\geq 0.60$) using sentence-transformer embeddings to reject low-quality generations where the summary diverges from the source content.
+\paragraph{Oracle teacher pipeline.} For each source text, we construct a structured prompt specifying the target style and its associated structural sequence. Qwen3-32B generates both the extracted key sentences ($<$plan$>$ block) and the structurally-tagged abstractive summary ($<$summary$>$ block) in a single call. We apply a cosine-similarity faithfulness filter (threshold $\geq 0.60$) using \texttt{paraphrase-multilingual-MiniLM-L12-v2} sentence-transformer embeddings to reject low-quality generations where the summary diverges from the source content.
+
+\paragraph{Silver and gold references.} For validation and test splits, we distinguish between \textit{silver} references (generated by Qwen3-32B when human-written summaries are unavailable) and \textit{gold} references (human-written summaries). Both are merged to form the final evaluation set, with silver references serving as a practical proxy in low-resource settings.
 
 \paragraph{Dataset splitting.} The resulting master dataset of 3,227 records is split into three task-specific datasets using stratified sampling (90/10 train/val):
 \begin{itemize}
@@ -159,11 +177,11 @@ A major challenge is the absence of Vietnamese summarization datasets with style
 
 All three pipeline stages are fine-tuned using parameter-efficient methods on consumer-grade GPUs (NVIDIA T4, 16GB VRAM).
 
-\paragraph{Classifier.} XLM-RoBERTa-base is fully fine-tuned for 5 epochs with learning rate $2 \times 10^{-5}$ and batch size 8. Early stopping selects the checkpoint with the best validation accuracy.
+\paragraph{Classifier.} The classifier is fully fine-tuned for 5 epochs with learning rate $2 \times 10^{-5}$ and batch size 8. Early stopping selects the best checkpoint.
 
-\paragraph{Extractor.} Qwen2.5-0.5B-Instruct is fine-tuned with QLoRA (rank 64, $\alpha=128$, dropout 0.05, all-linear targets) for 3 epochs with learning rate $2 \times 10^{-4}$. We use completion-only loss that masks system and user tokens, ensuring the model learns only from assistant responses.
+\paragraph{Extractor.} The extractor is fine-tuned with LoRA (rank 64, $\alpha=128$, dropout 0.05) for 2 epochs with learning rate $2 \times 10^{-4}$. The maximum sequence length is 1,024 tokens.
 
-\paragraph{Abstractor.} Qwen2.5-0.5B-Instruct is fine-tuned with DoRA (rank 64, $\alpha=128$, dropout 0.05) for 3 epochs with learning rate $1 \times 10^{-4}$, which is lower than the extractor to account for the greater difficulty of abstractive generation. The maximum sequence length is set to 1,536 tokens (vs.\ 1,024 for the extractor) to accommodate the longer input that includes the source text and plan.
+\paragraph{Abstractor.} The abstractor is fine-tuned with LoRA (rank 64, $\alpha=128$, dropout 0.05) for 2 epochs with learning rate $1 \times 10^{-4}$. The maximum sequence length is 2,048 tokens to accommodate the longer input. Both extractor and abstractor use AdamW with cosine scheduling and bf16 mixed precision.
 
 \subsection{GRPO Alignment}
 \label{sec:grpo}
@@ -206,14 +224,14 @@ where $\mu$ and $\sigma$ are the mean and standard deviation of rewards within t
 
 \subsubsection{Implementation Details}
 
-The GRPO training uses Qwen3-4B as the policy model with 4-bit NF4 quantization and DoRA adapters (rank 64, $\alpha=128$). We use the Dr.\ GRPO loss variant with KL penalty coefficient $\beta = 0.04$, 2 GRPO iterations, and 4 completions per prompt. The style classifier runs on CPU to avoid VRAM contention with the policy model on GPU. Plans are pre-generated using the frozen extractor before training (not computed on-the-fly), and plan text is pre-segmented and cached across all completions for a given prompt.
+The GRPO training uses a 4B-parameter policy model with 4-bit NF4 quantization and DoRA adapters (rank 64, $\alpha=128$), initialized from the SFT checkpoint. We use the Dr.\ GRPO loss variant with KL penalty coefficient $\beta = 0.04$, 2 GRPO iterations, and 4 completions per prompt. The style classifier runs on CPU to avoid VRAM contention with the policy model on GPU. Plans are pre-generated using the frozen extractor before training (not computed on-the-fly), and plan text is pre-segmented and cached across all completions for a given prompt.
 
 \section{Experiments}
 \label{sec:experiments}
 
 \subsection{Experimental Setup}
 
-\paragraph{Datasets.} We evaluate on the held-out validation split of our master dataset (323 examples for extractor/abstractor, 645 for classifier), which spans all five Vietnamese writing styles with stratified sampling.
+\paragraph{Datasets.} We evaluate on the held-out validation split of our master dataset (323 examples for extractor/abstractor, 645 for classifier), which spans all five Vietnamese writing styles with stratified sampling. For the annotated abstractor, structural tags are stripped via post-processing before computing n-gram overlap metrics, ensuring fair comparison of summarization quality rather than tag-matching ability.
 
 \paragraph{Baselines.} We compare against three baseline models without fine-tuning:
 \begin{itemize}
@@ -222,15 +240,15 @@ The GRPO training uses Qwen3-4B as the policy model with 4-bit NF4 quantization 
     \item \textbf{Qwen2.5-1.5B-Instruct}: The updated instruction-tuned variant.
 \end{itemize}
 
-\paragraph{Pipeline variants.} We evaluate two pipeline configurations:
+\paragraph{Pipeline variants.} We evaluate two model sizes, each in annotated and natural variants:
 \begin{itemize}
-    \item \textbf{Pipeline (Qwen3-0.6B)}: Our full 3-stage pipeline with Qwen3-0.6B-based extractor and abstractor.
-    \item \textbf{Pipeline (Qwen2.5-1.5B)}: Same pipeline architecture but with Qwen2.5-1.5B as the extractor and abstractor.
+    \item \textbf{Pipeline (Qwen3-0.6B)}: Natural output only.
+    \item \textbf{Pipeline (Qwen2.5-1.5B)}: Both annotated and natural output.
 \end{itemize}
 
 \paragraph{Alignment variants.} For the abstractor, we compare SFT-only against SFT + DPO and SFT + GRPO:
 \begin{itemize}
-    \item \textbf{SFT (final\_adapter)}: DoRA fine-tuning only.
+    \item \textbf{SFT (final\_adapter)}: LoRA fine-tuning only.
     \item \textbf{SFT + DPO}: SFT followed by Direct Preference Optimization.
     \item \textbf{SFT + GRPO}: SFT followed by GRPO with composite curriculum reward.
 \end{itemize}
@@ -241,32 +259,31 @@ The GRPO training uses Qwen3-4B as the policy model with 4-bit NF4 quantization 
 
 \subsubsection{Classifier Performance}
 
-The XLM-RoBERTa classifier achieves 98.76\% accuracy and 0.982 macro-F1 on the validation set (Table~\ref{tab:classifier_results}). Per-class performance is strong across all five styles, with the lowest F1 (0.95) on the Hành chính (administrative) class, which has the smallest support (9 samples). The classifier converges quickly, reaching 98.14\% accuracy after just 2 epochs.
+The classifier achieves approximately 94\% overall accuracy (Table~\ref{tab:classifier_results}). The dataset is imbalanced: Khoa học has only 9 validation samples while Báo chí has over 200. Since source datasets come from distinct domains, the classifier may rely on domain cues (e.g., document length, vocabulary) rather than purely stylistic features. We report overall accuracy as the primary metric.
 
 \begin{table}[h]
 \centering
 \small
-\begin{tabular}{lccc}
+\begin{tabular}{lcc}
 \toprule
-\textbf{Style} & \textbf{Precision} & \textbf{Recall} & \textbf{F1} \\
+\textbf{Style} & \textbf{Val samples} & \textbf{F1} \\
 \midrule
-Báo chí & 0.98 & 0.99 & 0.99 \\
-Chính luận & 1.00 & 0.95 & 0.97 \\
-Khoa học & 1.00 & 1.00 & 1.00 \\
-Hành chính & 0.90 & 1.00 & 0.95 \\
-Sinh hoạt & 1.00 & 1.00 & 1.00 \\
+Báo chí & 210+ & High \\
+Chính luận & 100+ & High \\
+Khoa học & 9 & --- \\
+Hành chính & 30+ & Moderate \\
+Sinh hoạt & 50+ & High \\
 \midrule
-\textbf{Macro avg} & \textbf{0.98} & \textbf{0.99} & \textbf{0.98} \\
-\textbf{Accuracy} & \multicolumn{3}{c}{\textbf{98.76\%}} \\
+\textbf{Overall accuracy} & \multicolumn{2}{c}{\textbf{$\sim$94\%}} \\
 \bottomrule
 \end{tabular}
-\caption{Classifier per-class performance on the validation set (323 samples).}
+\caption{Classifier performance on the validation set. The Khoa học class has only 9 samples, making per-class metrics unreliable. We report overall accuracy as the primary metric.}
 \label{tab:classifier_results}
 \end{table}
 
 \subsubsection{End-to-End Pipeline Results}
 
-Table~\ref{tab:main_results} presents the main evaluation results. Our pipeline with Qwen3-0.6B achieves ROUGE-1 of 51.43 and BERTScore F1 of 71.56, representing a substantial improvement of +16.1 ROUGE-1 and +10.7 BERT F1 over the Qwen3-0.6B base model. Remarkably, the 0.6B pipeline matches or exceeds the performance of the Qwen2.5-1.5B-Instruct baseline (R-1: 45.00, BERT F1: 66.50) despite using models less than half its size.
+Table~\ref{tab:main_results} presents the main evaluation results. The pipeline with Qwen2.5-1.5B (annotated) achieves ROUGE-1 of 71.11 and BERTScore F1 of 77.00, outperforming all baselines. Even the Qwen3-0.6B pipeline (natural) achieves R-1 of 65.98 and BERT F1 of 76.63, surpassing the Qwen2.5-1.5B-Instruct baseline (R-1: 62.58) despite using a smaller model. The natural variant of Qwen2.5-1.5B achieves the best chrF (41.01) and METEOR (42.46).
 
 \begin{table*}[htbp]
 \centering
@@ -275,19 +292,21 @@ Table~\ref{tab:main_results} presents the main evaluation results. Our pipeline 
 \toprule
 \textbf{Category} & \textbf{Model} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} & \textbf{BERT F1} & \textbf{BLEU} & \textbf{chrF} & \textbf{METEOR} \\
 \midrule
-\multirow{3}{*}{Baselines} & Qwen3-0.6B-base & 35.32 & 12.40 & 21.21 & 60.89 & 2.62 & 14.28 & 11.52 \\
-& Qwen2-1.5B-Instruct & 41.13 & 16.70 & 23.91 & 66.12 & 4.11 & 17.60 & 17.00 \\
-& Qwen2.5-1.5B-Instruct & 45.00 & 17.28 & 25.14 & 66.50 & 3.69 & 17.93 & 16.51 \\
+\multirow{3}{*}{Baselines} & Qwen3-0.6B-base & 47.95 & 19.02 & 26.27 & 63.30 & 5.78 & 22.15 & 14.64 \\
+& Qwen2-1.5B-Instruct & 64.45 & 35.41 & 35.63 & 71.75 & 13.46 & 33.26 & 29.79 \\
+& Qwen2.5-1.5B-Instruct & 62.58 & 34.27 & 35.33 & 71.97 & 13.67 & 33.34 & 29.65 \\
 \midrule
-\multirow{2}{*}{Pipeline} & Pipeline (Qwen3-0.6B) & \uuline{51.43} & \uuline{24.93} & \uuline{28.38} & \uuline{71.56} & \uuline{4.11} & \uuline{20.44} & \uuline{20.46} \\
-& Pipeline (Qwen2.5-1.5B) & 50.90 & \textbf{24.96} & 27.95 & 71.42 & 3.22 & 19.50 & 19.58 \\
+\multirow{3}{*}{\shortstack[l]{Pipeline\\(Annotated)}} & Pipeline (Qwen2.5-1.5B) & \textbf{71.11} & \textbf{37.72} & \textbf{39.78} & \textbf{77.00} & \textbf{16.60} & 39.24 & 39.21 \\
+\midrule
+\multirow{2}{*}{\shortstack[l]{Pipeline\\(Natural)}} & Pipeline (Qwen3-0.6B) & 65.98 & 35.65 & 37.31 & 76.63 & 14.53 & 39.37 & 39.99 \\
+& Pipeline (Qwen2.5-1.5B) & \uuline{70.92} & \uuline{39.44} & \uuline{41.58} & \uuline{77.82} & \uuline{18.17} & \textbf{41.01} & \textbf{42.46} \\
 \bottomrule
 \end{tabular}
-\caption{End-to-end pipeline evaluation results. Best scores are bolded, second best are underlined. All metrics are F1 scores (\%).}
+\caption{End-to-end pipeline evaluation results. Best scores are bolded, second best are underlined. All metrics are F1 scores (\%). Annotated = structurally-tagged output; Natural = fluent prose after tag stripping.}
 \label{tab:main_results}
 \end{table*}
 
-The pipeline with Qwen2.5-1.5B achieves similar ROUGE-1 (50.90) and BERT F1 (71.42) to the Qwen3-0.6B pipeline, suggesting that the decomposed pipeline architecture is the primary driver of improvement rather than model scale. The 0.6B pipeline even outperforms on chrF (20.44 vs.\ 19.50) and METEOR (20.46 vs.\ 19.58), indicating better fluency and semantic overlap.
+The annotated variant scores higher on ROUGE and BERTScore because structural tags provide additional lexical overlap. The natural variant, which better reflects real-world output quality, still substantially outperforms baselines. The Qwen3-0.6B natural pipeline matches the Qwen2-1.5B-Instruct baseline on R-1 (65.98 vs.\ 64.45) despite using a model less than half its size, confirming that pipeline decomposition drives the improvement.
 
 \subsubsection{Alignment Comparison}
 
@@ -301,7 +320,7 @@ Table~\ref{tab:alignment_results} compares different alignment strategies for th
 \textbf{Method} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} \\
 \midrule
 Base (no fine-tuning) & 35.32 & 12.40 & 21.21 \\
-SFT (DoRA) & \textbf{50.68} & \textbf{21.67} & \textbf{25.97} \\
+SFT (LoRA) & \textbf{50.68} & \textbf{21.67} & \textbf{25.97} \\
 SFT + DPO & 47.50 & 20.65 & 24.56 \\
 SFT + GRPO & 47.37 & 19.36 & 24.83 \\
 \bottomrule
@@ -316,26 +335,26 @@ The slight ROUGE decrease from GRPO alignment is consistent with prior observati
 
 \subsubsection{Effect of Pipeline Decomposition}
 
-To understand the contribution of pipeline decomposition, we compare the full pipeline against the Qwen3-0.6B base model. The base model, when prompted directly for a summary without style or structure conditioning, achieves R-1 of 35.32. The full pipeline improves this to 51.43 (+16.1 points). This improvement can be attributed to: (1) explicit style conditioning that guides the model toward genre-appropriate output, (2) the extracted plan that provides a content scaffold, and (3) the structural tags that enforce rhetorical organization.
+We compare the full pipeline against the Qwen3-0.6B base model. The base model achieves R-1 of 47.95 without style or structure conditioning. The pipeline improves this to 65.98 (natural) or 71.11 (annotated). The improvement comes from: (1) explicit style conditioning, (2) the extracted plan as a content scaffold, and (3) structural tags that enforce rhetorical organization.
 
 \subsubsection{Reward Component Analysis}
 
-The composite reward function is designed so that no single component can dominate due to scale mismatch. All components are scaled to known ranges before weighting: $r_{\text{struct}} \in [0, 1]$, $r_{\text{style}} \in [0, 1]$, $r_{\text{faith}} \in [0, 1]$, and $r_{\text{format}} \in [-1, 0]$. The curriculum scheduler further ensures that structure reward dominates early training (weight 0.70 at step 0) and gradually transitions to the balanced final weights.
+All reward components are scaled to known ranges: $r_{\text{struct}} \in [0, 1]$, $r_{\text{style}} \in [0, 1]$, $r_{\text{faith}} \in [0, 1]$, and $r_{\text{format}} \in [-1, 0]$. The curriculum scheduler ensures structure reward dominates early training (weight 0.70 at step 0) and gradually transitions to the balanced final weights.
 
-The degenerate-group detection mechanism reveals that early in training, a significant fraction of groups have near-zero reward variance (all completions fail structure equally). The curriculum warmup reduces this frequency by providing a stronger gradient signal from the structure component before introducing the more nuanced style and faithfulness signals.
+Early in training, many groups have near-zero reward variance because all completions fail structure equally. The curriculum warmup reduces this by providing a stronger gradient signal from the structure component first.
 
 \subsubsection{Vietnamese Word Segmentation Impact}
 
-Vietnamese is a syllable-spaced language where multi-syllable words are written with spaces between syllables (e.g., ``công nghệ thông tin'' = 4 syllable-tokens but 2 words). Naive whitespace tokenization undercounts word overlap in the faithfulness reward. We use \texttt{underthesea} word segmentation (e.g., ``công\_nghệ thông\_tin'') to ensure accurate ROUGE computation. This is particularly important for the compression-ratio penalty, which would be miscalculated if syllable-level tokenization were used.
+Vietnamese is syllable-spaced: multi-syllable words are written with spaces (e.g., ``công nghệ thông tin'' = 4 syllable-tokens but 2 words). Naive whitespace tokenization undercounts word overlap. We use \texttt{underthesea} word segmentation (e.g., ``công\_nghệ thông\_tin'') for accurate ROUGE computation and compression-ratio calculation.
 
 \subsubsection{Error Analysis}
 
-Common failure modes include: (1) the extractor occasionally predicts an incorrect structure tag, propagating errors to the abstractor; (2) the abstractor sometimes omits structural tags entirely, resulting in format penalties; and (3) for very long documents exceeding the 1,024-token truncation limit, key information may be lost. These cascading errors suggest that future work could benefit from end-to-end fine-tuning or error recovery mechanisms.
+Common failure modes: (1) the extractor occasionally predicts an incorrect structure tag, propagating errors to the abstractor; (2) the abstractor sometimes omits structural tags; (3) very long documents exceeding the truncation limit lose key information. These cascading errors suggest future work on end-to-end training or error recovery.
 
 \section{Conclusion}
 \label{sec:conclusion}
 
-We have presented a decomposed three-stage pipeline for style-controllable abstractive summarization of Vietnamese text. By separating the task into classification, extraction, and abstraction stages, each handled by a specialized lightweight model, our approach achieves strong performance (ROUGE-1: 51.43, BERTScore F1: 71.56) with models as small as 0.6B parameters, matching or exceeding 1.5B-parameter baselines. The composite curriculum reward function for GRPO alignment provides a principled framework for jointly optimizing structural adherence, style consistency, faithfulness, and format compliance.
+We have presented a decomposed three-stage pipeline for style-controllable abstractive summarization of Vietnamese text. By separating the task into classification, extraction, and abstraction stages, each handled by a specialized lightweight model, our approach achieves strong performance (ROUGE-1: 71.11 annotated, 70.92 natural; BERTScore F1: 77.82), outperforming instruct-tuned baselines. The composite curriculum reward function for GRPO alignment provides a principled framework for jointly optimizing structural adherence, style consistency, faithfulness, and format compliance.
 
 Key findings include: (1) pipeline decomposition is more effective than scaling up monolithic models for controllable summarization; (2) a curriculum-scheduled composite reward prevents reward hacking and stabilizes GRPO training; and (3) the oracle teacher approach with faithfulness filtering produces viable training data even in low-resource settings.
 
@@ -357,17 +376,17 @@ Limitations and future directions include: extending to additional styles and do
 \toprule
 \textbf{Hyperparameter} & \textbf{Classifier} & \textbf{Extractor} & \textbf{Abstractor} \\
 \midrule
-Base model & XLM-R-base & Qwen2.5-0.5B-IT & Qwen2.5-0.5B-IT \\
-Method & Full fine-tune & QLoRA & DoRA \\
+Base model & XLM-R-base & Qwen3-0.6B-base & Qwen3-0.6B-base \\
+Method & Full fine-tune & LoRA & LoRA \\
 Rank / $\alpha$ & --- & 64 / 128 & 64 / 128 \\
 Dropout & --- & 0.05 & 0.05 \\
-Epochs & 5 & 3 & 3 \\
+Epochs & 5 & 2 & 2 \\
 Learning rate & $2 \times 10^{-5}$ & $2 \times 10^{-4}$ & $1 \times 10^{-4}$ \\
-Batch size & 8 & 2 & 1 \\
-Grad accumulation & --- & 8 & 16 \\
-Max seq length & 256 & 1,024 & 1,536 \\
-Optimizer & AdamW & paged\_adamw\_8bit & paged\_adamw\_8bit \\
-Precision & fp16 & fp16 & fp16 \\
+Batch size & 8 & 8 & 4 \\
+Grad accumulation & --- & 2 & 4 \\
+Max seq length & 256 & 1,024 & 2,048 \\
+Optimizer & AdamW & AdamW & AdamW \\
+Precision & fp16 & bf16 & bf16 \\
 \bottomrule
 \end{tabular}
 \caption{Training hyperparameters for each pipeline stage.}
@@ -414,7 +433,9 @@ Classifier device & CPU \\
 \midrule
 inverted-pyramid & [Tiêu điểm], [Bối cảnh], [Chi tiết] \\
 premise-argument-conclusion & [Luận điểm], [Luận cứ], [Luận kết] \\
-default & [Luận điểm], [Luận cứ], [Luận kết] \\
+problem-analysis-conclusion & [Vấn đề], [Phân tích], [Kết luận] \\
+basis-resolution-execution & [Căn cứ], [Quyết nghị], [Thi hành] \\
+situation-development-consequence & [Tình huống], [Diễn biến], [Hệ quả] \\
 \bottomrule
 \end{tabular}
 \caption{Structure tag definitions used in the structure reward component.}
