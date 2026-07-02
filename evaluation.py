@@ -302,7 +302,7 @@ def main():
     print(f"Model loaded. Total params: {total_params:,}")
 
     # ── Load data ─────────────────────────────
-    # split_file = os.path.join(args.data_dir, f"{args.split}.jsonl")
+    split_file = os.path.join(args.data_dir, f"{args.split}.jsonl")
     dataset = load_dataset("json", data_files=args.data, split="train")  # HF loads single file as "train"
     print(f"Loaded {len(dataset)} examples from {split_file}")
 
