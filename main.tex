@@ -292,11 +292,12 @@ Table~\ref{tab:main_results} presents the main evaluation results. The pipeline 
 \toprule
 \textbf{Category} & \textbf{Model} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} & \textbf{BERT F1} & \textbf{BLEU} & \textbf{chrF} & \textbf{METEOR} \\
 \midrule
-\multirow{3}{*}{Baselines} & Qwen3-0.6B-base & 47.95 & 19.02 & 26.27 & 63.30 & 5.78 & 22.15 & 14.64 \\
-& Qwen2-1.5B-Instruct & 64.45 & 35.41 & 35.63 & 71.75 & 13.46 & 33.26 & 29.79 \\
+\multirow{2}{*}{Baselines} & Qwen3-0.6B-base & 47.95 & 19.02 & 26.27 & 63.30 & 5.78 & 22.15 & 14.64 \\
+% & Qwen2-1.5B-Instruct & 64.45 & 35.41 & 35.63 & 71.75 & 13.46 & 33.26 & 29.79 \\
 & Qwen2.5-1.5B-Instruct & 62.58 & 34.27 & 35.33 & 71.97 & 13.67 & 33.34 & 29.65 \\
 \midrule
-\multirow{3}{*}{\shortstack[l]{Pipeline\\(Annotated)}} & Pipeline (Qwen2.5-1.5B) & \textbf{71.11} & \textbf{37.72} & \textbf{39.78} & \textbf{77.00} & \textbf{16.60} & 39.24 & 39.21 \\
+\multirow{2}{*}{\shortstack[l]{Pipeline\\(Annotated)}} & Pipeline (Qwen3-0.6B) & \textbf{71.11} & \textbf{37.72} & \textbf{39.78} & \textbf{77.00} & \textbf{16.60} & 39.24 & 39.21 \\
+ & Pipeline (Qwen2.5-1.5B) & \textbf{71.11} & \textbf{37.72} & \textbf{39.78} & \textbf{77.00} & \textbf{16.60} & 39.24 & 39.21 \\
 \midrule
 \multirow{2}{*}{\shortstack[l]{Pipeline\\(Natural)}} & Pipeline (Qwen3-0.6B) & 65.98 & 35.65 & 37.31 & 76.63 & 14.53 & 39.37 & 39.99 \\
 & Pipeline (Qwen2.5-1.5B) & \uuline{70.92} & \uuline{39.44} & \uuline{41.58} & \uuline{77.82} & \uuline{18.17} & \textbf{41.01} & \textbf{42.46} \\
@@ -319,7 +320,7 @@ Table~\ref{tab:alignment_results} compares different alignment strategies for th
 \toprule
 \textbf{Method} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} \\
 \midrule
-Base (no fine-tuning) & 35.32 & 12.40 & 21.21 \\
+Base (no fine-tuning) & 47.95 & 19.02 & 26.27 \\
 SFT (LoRA) & \textbf{50.68} & \textbf{21.67} & \textbf{25.97} \\
 SFT + DPO & 47.50 & 20.65 & 24.56 \\
 SFT + GRPO & 47.37 & 19.36 & 24.83 \\

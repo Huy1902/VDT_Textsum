@@ -592,6 +592,15 @@ def main():
                 if line:
                     obj = json.loads(line)
                     if "source_text" not in obj:
+                        if "messages" in obj:
+                            for msg in obj["messages"]:
+                                if msg.get("role") == "user":
+                                    content = msg.get("content", "")
+                                    if content.startswith("Văn bản gốc:\n"):
+                                        obj["source_text"] = content.replace("Văn bản gốc:\n", "", 1).strip()
+                                        break
+                    
+                    if "source_text" not in obj:
                         print(f"  WARNING: skipping record without 'source_text' key")
                         continue
                     records.append(obj)
