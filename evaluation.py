@@ -196,6 +196,7 @@ def generate_summaries(model, tokenizer, examples, max_new_tokens=256, max_input
         generated_ids = outputs[0][input_ids.shape[-1]:]
         prediction = tokenizer.decode(generated_ids, skip_special_tokens=True)
         predictions.append(prediction)
+        print("prediction", prediction)
 
     return predictions
 
