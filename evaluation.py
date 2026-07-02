@@ -307,8 +307,8 @@ def main():
     dataset = load_dataset("json", data_files=args.data, split="train")  # HF loads single file as "train"
     print(f"Loaded {len(dataset)} examples from {split_file}")
 
-    if args.num_samples > 0:
-        dataset = dataset.shuffle(seed=args.seed).select(range(min(args.num_samples, len(dataset))))
+    # if args.num_samples > 0:
+    #     dataset = dataset.shuffle(seed=args.seed).select(range(min(args.num_samples, len(dataset))))
     examples = list(dataset)
     print(f"Evaluating on {len(examples)} samples\n")
 
