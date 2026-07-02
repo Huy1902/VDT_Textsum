@@ -31,3 +31,6 @@ main.out
 main.fdb_latexmk
 main.fls
 info.md
+update.md
+out_grpo.jsonl
+judge_results.jsonl

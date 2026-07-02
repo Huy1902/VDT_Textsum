@@ -44,12 +44,13 @@ client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
 JUDGE_PROMPT = """Bạn là một chuyên gia đánh giá tóm tắt văn bản tiếng Việt.
 Nhiệm vụ của bạn là so sánh hai bản tóm tắt (Tóm tắt A và Tóm tắt B) dựa trên Văn bản gốc được cung cấp.
 
-Bạn CHỈ ĐƯỢC đánh giá dựa trên 2 tiêu chí sau:
+Bạn CHỈ ĐƯỢC đánh giá dựa trên 3 tiêu chí sau:
 1. Tính trung thực (Faithfulness): Tóm tắt có bịa đặt thông tin (hallucinate), sai lệch thực tế hoặc mâu thuẫn với Văn bản gốc không?
 2. Độ bao quát (Coverage): Tóm tắt có bao hàm được các thông tin quan trọng nhất, cốt lõi nhất từ Văn bản gốc không?
+3. Cấu trúc và Văn phong (Structure & Style): Tóm tắt có tuân thủ cấu trúc được yêu cầu và văn phong phù hợp không? Việc tuân thủ đúng định dạng cấu trúc là một điểm cộng(plus point).
 
 QUY TẮC QUAN TRỌNG:
-- BỎ QUA các vấn đề về hành văn. Chúng tôi chỉ quan tâm đến chất lượng tóm tắt cốt lõi (sự thật và thông tin).
+- BỎ QUA các lỗi chính tả nhỏ. Tập trung vào chất lượng thông tin, sự trung thực và cấu trúc của bản tóm tắt.
 
 Văn bản gốc:
 {source_text}
@@ -60,7 +61,7 @@ Tóm tắt A:
 Tóm tắt B:
 {summary_b}
 
-Hãy đưa ra lập luận từng bước (step-by-step reasoning) bằng tiếng Việt để so sánh hai bản tóm tắt về Tính trung thực và Độ bao quát. 
+Hãy đưa ra lập luận từng bước (step-by-step reasoning) bằng tiếng Việt để so sánh hai bản tóm tắt về Tính trung thực, Độ bao quát, và Cấu trúc. 
 Cuối cùng, ở DÒNG CUỐI CÙNG của câu trả lời, bạn BẮT BUỘC phải đưa ra phán quyết chung cuộc theo đúng định dạng sau:
 Winner: A 
 (hoặc Winner: B, hoặc Winner: Tie)
@@ -110,7 +111,7 @@ async def call_judge_api(prompt: str) -> str:
             {"role": "user",   "content": prompt},
         ],
         temperature=0.1,  # Low temp for evaluation
-        max_tokens=1024,
+        max_tokens=4096,
     )
     raw = response.choices[0].message.content or ""
     return strip_thinking(raw)
@@ -138,9 +139,9 @@ def extract_winner(response: str) -> str:
 
 async def process_pair(item, sem: asyncio.Semaphore) -> dict:
     async with sem:
-        # Strip annotated structural tags to ensure judge only evaluates the natural text
-        sum_a_clean = naturalize_summary(item['summary_a'])
-        sum_b_clean = naturalize_summary(item['summary_b'])
+        # Do not strip structural tags so the judge can evaluate structure
+        sum_a_clean = item['summary_a']
+        sum_b_clean = item['summary_b']
         
         # Randomize order to avoid positional bias
         swap = random.choice([True, False])
@@ -190,7 +191,7 @@ async def main_async():
         return
 
     print(f"\nUsing API judge model: {MODEL_NAME} at {BASE_URL}")
-    print("All summaries will be naturalized (structural tags stripped) before judging.")
+    print("Summaries will be evaluated WITH structural tags to assess formatting and style.")
 
     stats = Counter()
     sem = asyncio.Semaphore(args.concurrency)

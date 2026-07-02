@@ -53,6 +53,8 @@ def parse_args():
     # Data
     p.add_argument("--data_dir", type=str, default="sft_style_data",
                     help="Directory containing sft_train.jsonl, sft_test.jsonl")
+    p.add_argument("--data", type=str, default="sft_style_data/sft_test_natural.jsonl",
+                    help="test path")                    
     p.add_argument("--split", type=str, default="sft_test", choices=["sft_train", "sft_test"],
                     help="Which split to evaluate on")
     p.add_argument("--num_samples", type=int, default=100,
@@ -300,8 +302,8 @@ def main():
     print(f"Model loaded. Total params: {total_params:,}")
 
     # ── Load data ─────────────────────────────
-    split_file = os.path.join(args.data_dir, f"{args.split}.jsonl")
-    dataset = load_dataset("json", data_files=split_file, split="train")  # HF loads single file as "train"
+    # split_file = os.path.join(args.data_dir, f"{args.split}.jsonl")
+    dataset = load_dataset("json", data_files=args.data, split="train")  # HF loads single file as "train"
     print(f"Loaded {len(dataset)} examples from {split_file}")
 
     if args.num_samples > 0:
