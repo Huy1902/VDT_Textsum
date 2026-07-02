@@ -133,7 +133,32 @@ def build_abstractor_user(
 
 def strip_thinking(text: str) -> str:
     """Remove Qwen3 <think>...</think> reasoning blocks, even if unclosed."""
-    return re.sub(r"<think>.*?(?=</think>|<plan>|<summary>|$)(?:</think>)?", "", text, flags=re.DOTALL).strip()
+    # First, strip all perfectly closed think blocks
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    
+    # Check if there is an unclosed <think> tag left
+    start = text.find("<think>")
+    if start != -1:
+        # Search for boundaries that indicate the end of reasoning
+        tag_start = text.find("<summary>", start)
+        plan_start = text.find("<plan>", start)
+        
+        stops = [s for s in (tag_start, plan_start) if s != -1]
+        
+        # Also look for a structural label like `[Label]:` as a boundary
+        label_match = re.search(r"\n\s*\[.*?\]\s*:", text[start:])
+        if label_match:
+            stops.append(start + label_match.start())
+            
+        if stops:
+            # Strip from <think> to the first boundary
+            text = text[:start] + text[min(stops):]
+        else:
+            # Fallback: We can't find where reasoning ends. 
+            # To avoid returning an empty string, just remove the <think> literal.
+            text = text.replace("<think>", "", 1)
+            
+    return text.strip()
 
 
 def extract_tag(text: str, tag: str) -> str:

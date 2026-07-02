@@ -26,7 +26,10 @@
 
 \title{Style-Aware Controllable Abstractive Summarization for Vietnamese Text via Decomposed Pipeline and Reinforcement Learning}
 
-\author{Quoc Huy Nguyen \\  University of Engineering and Technology\\ VNU, Vietnam\\ \texttt{23020082@vnu.edu.vn}}
+\author{Quoc Huy Nguyen \\  University of Engineering and Technology\\ VNU, Vietnam\\ \texttt{23020082@vnu.edu.vn}
+\And
+Xuan-Dung Doan \\ Viettel Artificial Intelligence Center \\ Viettel Group, Vietnam \\ \texttt{dungdx4@viettel.com.vn}
+}
 
 \begin{document}
 \maketitle
@@ -86,7 +89,12 @@ Controllable summarization allows users to specify attributes of the generated s
 
 \subsection{Reinforcement Learning for Summarization}
 Reinforcement learning from human feedback (RLHF) has been widely adopted for aligning LLMs with human preferences \citep{ouyang2022instructgpt}. Direct Preference Optimization (DPO) \citep{rafailov2024dpo} simplifies this by treating the alignment problem as a classification task. Group Relative Policy Optimization (GRPO) \citep{shao2024deepseekmath} eliminates the need for a separate reward model by computing advantages from group-level reward statistics. For summarization specifically, \citet{stiennon2020learning} demonstrated that RLHF significantly improves summary quality. Our work extends GRPO to the controllable summarization setting with a composite reward that captures multiple quality dimensions simultaneously.
-
+\begin{figure*}[h]
+\centering
+\includegraphics[width=1\textwidth]{figure/pipeline.png}
+\caption{Three-stage pipeline for style-controllable Vietnamese summarization. The Classifier assigns a style label from the raw input; the Extractor consumes the style label and produces the structure tag together with key sentences; the Abstractor consumes the structure and key sentences (optionally refined via GRPO) to produce either annotated or natural-language output.}
+\label{fig:pipeline}
+\end{figure*}
 \subsection{Pipeline Approaches for NLP}
 Decomposing complex NLP tasks into pipeline stages has a long history. Recent work has shown that specialized pipeline components can outperform end-to-end models when training data is limited \citep{min2019discrete}. In summarization, \citet{gehrmann2018bottom} proposed a bottom-up approach that first selects content then generates text. Our three-stage decomposition is inspired by this line of work but is specifically designed for style-controllable summarization, where the classification stage provides essential conditioning information for downstream extraction and abstraction.
 
@@ -95,19 +103,6 @@ Decomposing complex NLP tasks into pipeline stages has a long history. Recent wo
 
 \subsection{Overview}
 Our system processes an input document through three sequential stages, as illustrated in Figure~\ref{fig:pipeline}. Each stage is a separately fine-tuned model that specializes in one aspect of the summarization process. The classification stage determines the document's writing style, which conditions the extraction stage to select key sentences and determine rhetorical structure, which in turn guides the abstraction stage to produce a structurally-tagged summary.
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=0.48\textwidth]{figure/pipeline.png}
-\caption{Three-stage pipeline for style-controllable Vietnamese summarization. The Classifier assigns a style label from the raw input; the Extractor consumes the style label and produces the structure tag together with key sentences; the Abstractor consumes the structure and key sentences (optionally refined via GRPO) to produce either annotated or natural-language output.}
-\label{fig:pipeline}
-\end{figure}
-
-\subsection{Stage 1: Style Classification}
-\label{sec:classifier}
-
-The first stage classifies the input document into one of five Vietnamese writing styles, each associated with a distinct rhetorical structure:
-
 \begin{table*}[h]
 \centering
 \small
@@ -125,6 +120,13 @@ Sinh hoạt (Social media) & Situation-Development-Consequence & Tình huống, 
 \caption{Five Vietnamese writing styles and their associated rhetorical structures.}
 \label{tab:styles}
 \end{table*}
+
+
+\subsection{Stage 1: Style Classification}
+\label{sec:classifier}
+
+The first stage classifies the input document into one of five Vietnamese writing styles, each associated with a distinct structure as shown in Table \ref{tab:styles}
+
 
 We fine-tune a pre-trained multilingual encoder \citep{conneau2020xlmr} as a 5-class sequence classifier. The model takes the source text as input and outputs a probability distribution over the five style classes. The predicted style label provides the display name (e.g., ``Báo chí'') for the extractor and the internal key (e.g., ``báo\_chí'') for structure lookup.
 
@@ -147,11 +149,11 @@ We train two variants. The \textbf{annotated version} outputs structurally-tagge
 \subsection{Training Data Generation}
 \label{sec:data_generation}
 
-A major challenge is the absence of Vietnamese summarization datasets with style and structure annotations. We address this through an oracle teacher pipeline using Qwen3-32B accessed via the FPT Cloud API. Figure~\ref{fig:data_processing} summarizes the full data-generation and splitting workflow.
+A major challenge is the absence of Vietnamese summarization datasets with style and structure annotations. We address this through an oracle teacher pipeline using Qwen3-32B accessed via the FPT Cloud API. Figure \ref{fig:data_processing} summarizes the full data-generation and splitting workflow.
 
-\begin{figure*}[t]
+\begin{figure*}[h]
 \centering
-\includegraphics[width=0.85\textwidth]{figure/data_processing.png}
+\includegraphics[width=0.95\textwidth]{figure/data_processing.png}
 \caption{Data processing pipeline. Raw documents from four domain-specific source datasets (ViMs, legal, functional, and social) are assigned a style label, then either summarized by Qwen3-32B or paired with human-written summaries. The resulting fully-summarized records are filtered by cosine-similarity faithfulness and split into the Classifier, Extractor, and Abstractor task-specific datasets, which in turn feed SFT of the corresponding stage and the GRPO reward computation, culminating in pipeline validation on natural-language output.}
 \label{fig:data_processing}
 \end{figure*}
@@ -282,7 +284,7 @@ Sinh hoạt & 50+ & High \\
 
 Table~\ref{tab:main_results} presents the main evaluation results. The pipeline with Qwen2.5-1.5B (annotated) achieves ROUGE-1 of 71.11 and BERTScore F1 of 77.00, outperforming all baselines. Even the Qwen3-0.6B pipeline (natural) achieves R-1 of 65.98 and BERT F1 of 76.63, surpassing the Qwen2.5-1.5B-Instruct baseline (R-1: 62.58) despite using a smaller model. The natural variant of Qwen2.5-1.5B achieves the best chrF (41.01) and METEOR (42.46).
 
-\begin{table*}[htbp]
+\begin{table*}[h]
 \centering
 \small
 \begin{tabular}{llccccccc}
@@ -293,11 +295,11 @@ Table~\ref{tab:main_results} presents the main evaluation results. The pipeline 
 % & Qwen2-1.5B-Instruct & 64.45 & 35.41 & 35.63 & 71.75 & 13.46 & 33.26 & 29.79 \\
 & Qwen2.5-1.5B-Instruct & 62.58 & 34.27 & 35.33 & 71.97 & 13.67 & 33.34 & 29.65 \\
 \midrule
-\multirow{2}{*}{\shortstack[l]{Pipeline\\(Annotated)}} & Pipeline (Qwen3-0.6B) & \textbf{71.11} & \textbf{37.72} & \textbf{39.78} & \textbf{77.00} & \textbf{16.60} & 39.24 & 39.21 \\
- & Pipeline (Qwen2.5-1.5B) & \textbf{71.11} & \textbf{37.72} & \textbf{39.78} & \textbf{77.00} & \textbf{16.60} & 39.24 & 39.21 \\
+\multirow{2}{*}{\shortstack[l]{Pipeline\\(Annotated)}} & Pipeline (Qwen3-0.6B) & 70.15 & \uuline{38.16} & \uuline{39.94} & \uuline{77.63} & \uuline{17.07} & \uuline{40.62} & \uuline{41.55} \\
+ & Pipeline (Qwen2.5-1.5B) & \textbf{71.11} & 37.72 & 39.78 & 77.00 & 16.60 & 39.24 & 39.21 \\
 \midrule
 \multirow{2}{*}{\shortstack[l]{Pipeline\\(Natural)}} & Pipeline (Qwen3-0.6B) & 65.98 & 35.65 & 37.31 & 76.63 & 14.53 & 39.37 & 39.99 \\
-& Pipeline (Qwen2.5-1.5B) & \uuline{70.92} & \uuline{39.44} & \uuline{41.58} & \uuline{77.82} & \uuline{18.17} & \textbf{41.01} & \textbf{42.46} \\
+& Pipeline (Qwen2.5-1.5B) & \uuline{70.92} & \textbf{39.44} & \textbf{41.58} & \textbf{77.82} & \textbf{18.17} & \textbf{41.01} & \textbf{42.46} \\
 \bottomrule
 \end{tabular}
 \caption{End-to-end pipeline evaluation results. Best scores are bolded, second best are underlined. All metrics are F1 scores (\%). Annotated = structurally-tagged output; Natural = fluent prose after tag stripping.}
