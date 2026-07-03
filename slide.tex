@@ -1,0 +1,338 @@
+\documentclass[aspectratio=169]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{multirow}
+
+\usetheme{Madrid}
+
+\definecolor{primary}{HTML}{1C3557}
+\definecolor{accent}{HTML}{E8651A}
+\definecolor{muted}{HTML}{5A6A7A}
+
+\setbeamercolor{palette primary}{bg=primary, fg=white}
+\setbeamercolor{palette secondary}{bg=primary!85, fg=white}
+\setbeamercolor{palette tertiary}{bg=primary!70, fg=white}
+\setbeamercolor{frametitle}{bg=primary, fg=white}
+\setbeamercolor{title}{fg=white}
+\setbeamercolor{subtitle}{fg=white!85}
+\setbeamercolor{author in head/foot}{bg=primary!80}
+\setbeamercolor{title in head/foot}{bg=primary}
+\setbeamercolor{date in head/foot}{bg=primary!60}
+\setbeamercolor{structure}{fg=primary}
+\setbeamercolor{alerted text}{fg=accent}
+\setbeamercolor{block title}{bg=primary!15, fg=primary}
+\setbeamercolor{block body}{bg=primary!5}
+\setbeamercolor{block title alerted}{bg=accent!20, fg=accent!80!black}
+\setbeamercolor{block body alerted}{bg=accent!5}
+
+\setbeamerfont{frametitle}{size=\large, series=\bfseries}
+\setbeamerfont{title}{size=\LARGE, series=\bfseries}
+\setbeamerfont{block title}{series=\bfseries}
+
+\title[Style-Aware Vietnamese Summarization]{Style-Aware Controllable Abstractive Summarization}
+\subtitle{Decomposed Pipeline \& GRPO Alignment for Vietnamese Text}
+\author{104 Quoc Huy Nguyen}
+\date{\today}
+
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{Roadmap}
+\begin{itemize}
+  \item \textbf{Introduction} --- Motivation \& challenges
+  \item \textbf{Pipeline} --- Classify $\rightarrow$ Extract $\rightarrow$ Abstract
+  \item \textbf{Data} --- Oracle teacher \& faithfulness filtering
+  \item \textbf{GRPO} --- Composite reward \& curriculum scheduling
+  \item \textbf{Results} --- Metrics, alignment comparison, LLM-as-judge
+  \item \textbf{Conclusion} --- Findings \& limitations
+\end{itemize}
+\end{frame}
+
+
+\section{Introduction}
+
+\begin{frame}{Motivation}
+\begin{itemize}
+  \item \textbf{Problem}: Generic summaries ignore genre-specific structure \& style
+  \item \textbf{Gap}: No Vietnamese dataset with style/structure annotations
+  \item \textbf{Challenge}: Low-resource, morphologically complex language
+  \item \textbf{Solution}: Decomposed 3-stage pipeline + GRPO alignment
+  \item \textbf{Result}: Exceeds instruct-tuned models 2.5$\times$ larger
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Five Styles $\times$ Five Structures}
+\begin{table}
+\centering
+\small
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{ll}
+\toprule
+\textbf{Style} & \textbf{Structure} \\
+\midrule
+Journalism & Inverted pyramid \\
+Editorial & Premise-Argument-Conclusion \\
+Scientific & Problem-Analysis-Conclusion \\
+Administrative & Basis-Resolution-Execution \\
+Social media & Situation-Development-Consequence \\
+\bottomrule
+\end{tabular}
+\end{table}
+\vspace{6pt}
+Each style $\rightarrow$ ordered rhetorical section tags.
+\end{frame}
+
+
+\section{Pipeline}
+
+\begin{frame}{Pipeline Overview}
+\begin{center}
+  \includegraphics[width=0.85\textwidth, keepaspectratio]{figure/pipeline.png}
+\end{center}
+\end{frame}
+
+\begin{frame}{Stage 1: Classifier}
+\begin{itemize}
+  \item XLM-RoBERTa-base, 5-class, full fine-tune
+  \item Input: raw text $\rightarrow$ Output: style label
+  \item $\sim$94\% accuracy
+  \item Conditions downstream stages
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Stage 2: Extractor}
+\begin{itemize}
+  \item Qwen3-0.6B + LoRA (r=64, $\alpha$=128)
+  \item Input: text + style $\rightarrow$ Output: structure tag + key sentences
+  \item Model \emph{learns} structure (not heuristic)
+  \item 2 epochs, lr $2\!\times\!10^{-4}$, max 1024 tokens
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Stage 3: Abstractor}
+\begin{itemize}
+  \item Qwen3-0.6B + LoRA (r=64, $\alpha$=128)
+  \item Input: text + style + structure + plan
+  \item Two variants:
+  \begin{itemize}
+    \item \textbf{Annotated}: structurally-tagged output
+    \item \textbf{Natural}: fluent prose (tags stripped)
+  \end{itemize}
+  \item Further aligned via GRPO
+\end{itemize}
+\end{frame}
+
+
+\section{Data}
+
+\begin{frame}{Data Generation}
+\begin{columns}
+\begin{column}{0.52\textwidth}
+  \begin{itemize}
+    \item \textbf{Teacher}: Qwen3-32B (FPT Cloud API)
+    \item \textbf{Filter}: cosine sim $\geq 0.60$
+    \item \textbf{Total}: 3,227 records, 5 styles
+    \item \textbf{Split}: 90/10 stratified
+    \item Classifier: 5,809 / 645
+    \item Extractor: 2,904 / 323
+    \item Abstractor: 2,904 / 323
+  \end{itemize}
+\end{column}
+\begin{column}{0.45\textwidth}
+  \begin{figure}
+    \centering
+    \includegraphics[width=\linewidth, keepaspectratio]{figure/data_processing.png}
+  \end{figure}
+\end{column}
+\end{columns}
+\end{frame}
+
+
+\section{GRPO Alignment}
+
+\begin{frame}{Why GRPO over DPO?}
+\begin{itemize}
+  \item SFT $\neq$ explicit structure/style optimization
+  \item \textbf{DPO}: off-policy, noisy preference data $\rightarrow$ poor results
+  \item \textbf{GRPO}: on-policy, no critic needed, group-level advantages
+\end{itemize}
+\vspace{6pt}
+\begin{block}{Group Advantage}
+\[
+  A_i = \frac{R_i - \mu}{\sigma + \epsilon}, \quad G = 4,\ \epsilon = 10^{-4}
+\]
+\end{block}
+\end{frame}
+
+\begin{frame}{Composite Reward}
+\[
+  R = w_s \cdot r_{\text{struct}} + w_y \cdot r_{\text{style}} + w_f \cdot r_{\text{faith}} + w_m \cdot r_{\text{format}}
+\]
+\vspace{4pt}
+\begin{itemize}
+  \item $r_{\text{struct}}$: tag presence + order $-$ duplicates \hfill $[0,1]$
+  \item $r_{\text{style}}$: frozen classifier softmax prob \hfill $[0,1]$
+  \item $r_{\text{faith}}$: ROUGE-1 F1 vs plan + compression penalty \hfill $[0,1]$
+  \item $r_{\text{format}}$: penalties for missing tags, short output, repetition \hfill $[-1,0]$
+\end{itemize}
+\vspace{4pt}
+Defaults: $w_s\!=\!0.25,\ w_y\!=\!0.30,\ w_f\!=\!0.30,\ w_m\!=\!0.15$
+\end{frame}
+
+\begin{frame}{Curriculum Scheduling}
+\begin{columns}
+\begin{column}{0.52\textwidth}
+  \begin{itemize}
+    \item Early: all completions fail structure $\rightarrow$ zero-variance groups
+    \item Fix: $w_s$: $0.70 \rightarrow 0.25$ over $K\!=\!500$ steps
+    \[
+      w_s(t) = 0.70 + \min\!\left(\tfrac{t}{K},1\right)(0.25 - 0.70)
+    \]
+    \item Freed weight $\rightarrow$ style, faith, format
+    \item Prevents reward hacking
+  \end{itemize}
+\end{column}
+\begin{column}{0.45\textwidth}
+  \begin{figure}
+    \centering
+    \includegraphics[width=\linewidth, keepaspectratio]{figure/grpo_reward.png}
+  \end{figure}
+\end{column}
+\end{columns}
+\end{frame}
+
+
+\section{Results}
+
+\begin{frame}{End-to-End Results}
+\begin{table}
+\centering
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{llccccc}
+\toprule
+& \textbf{Model} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} & \textbf{BERT} & \textbf{MET} \\
+\midrule
+\multirow{2}{*}{Base} & Qwen3-0.6B & 47.95 & 19.02 & 26.27 & 63.30 & 14.64 \\
+& Qwen2.5-1.5B-Inst & 62.58 & 34.27 & 35.33 & 71.97 & 29.65 \\
+\midrule
+\multirow{2}{*}{Ann.} & Q3-0.6B pipe & 70.15 & 38.16 & 39.94 & 77.63 & 41.55 \\
+& Q2.5-1.5B pipe & \textbf{71.11} & 37.72 & 39.78 & 77.00 & 39.21 \\
+\midrule
+\multirow{2}{*}{Nat.} & Q3-0.6B pipe & 65.98 & 35.65 & 37.31 & 76.63 & 39.99 \\
+& Q2.5-1.5B pipe & 70.92 & \textbf{39.44} & \textbf{41.58} & \textbf{77.82} & \textbf{42.46} \\
+\bottomrule
+\end{tabular}
+\end{table}
+\vspace{4pt}
+\small 0.6B pipeline \textbf{exceeds} 1.5B-Instruct on all metrics.
+\end{frame}
+
+\begin{frame}{Alignment: SFT vs DPO vs GRPO}
+\begin{columns}
+\begin{column}{0.45\textwidth}
+\begin{table}
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} \\
+\midrule
+Base & 47.95 & 19.02 & 26.27 \\
+SFT+DPO & 47.50 & 20.65 & 24.56 \\
+SFT & \textbf{70.15} & \textbf{38.16} & \textbf{39.94} \\
+SFT+GRPO & 69.42 & 37.14 & 37.92 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\end{column}
+\begin{column}{0.50\textwidth}
+  \begin{block}{Key Points}
+    \begin{itemize}
+      \item SFT = highest ROUGE (surface overlap)
+      \item GRPO: $<$1pt drop, more abstractive
+      \item DPO: noisy preference data $\rightarrow$ fails
+      \item ROUGE misses structure/style gains
+    \end{itemize}
+  \end{block}
+\end{column}
+\end{columns}
+\end{frame}
+
+\begin{frame}{LLM-as-Judge: SFT vs GRPO}
+\begin{columns}
+\begin{column}{0.48\textwidth}
+  \begin{block}{Setup}
+    \begin{itemize}
+      \item Judge: Qwen3-32B pairwise
+      \item 100 samples, random A/B order
+      \item Criteria: faithfulness, coverage, structure \& style
+    \end{itemize}
+  \end{block}
+  \vspace{6pt}
+  \begin{alertblock}{Adjusted Win Rate}
+    \centering\large
+    SFT: 42\% \quad \textbf{GRPO: 58\%}
+  \end{alertblock}
+\end{column}
+\begin{column}{0.48\textwidth}
+  \begin{block}{Takeaway}
+    \begin{itemize}
+      \item GRPO wins on structure \& style
+      \item ROUGE drop = more abstractive, diverse output
+      \item Confirms GRPO gains beyond n-gram overlap
+    \end{itemize}
+  \end{block}
+\end{column}
+\end{columns}
+\end{frame}
+
+
+\section{Conclusion}
+
+\begin{frame}{Conclusion}
+\begin{columns}
+\begin{column}{0.48\textwidth}
+  \begin{block}{Findings}
+    \begin{itemize}
+      \item Pipeline decomposition $>$ scaling
+      \item Curriculum reward prevents hacking
+      \item Oracle teacher + filtering = viable data
+      \item GRPO: 58\% win rate vs SFT
+    \end{itemize}
+  \end{block}
+\end{column}
+\begin{column}{0.48\textwidth}
+  \begin{block}{Limitations}
+    \begin{itemize}
+      \item Eval circularity (same oracle teacher)
+      \item Style = domain label
+      \item No held-out test set
+      \item Plan-scaffold advantage
+      \item No human evaluation
+    \end{itemize}
+  \end{block}
+\end{column}
+\end{columns}
+\end{frame}
+
+\begin{frame}
+\centering
+\vspace{1.5cm}
+{\Huge\bfseries\color{primary} Thank You}\\[10pt]
+{\large Questions?}\\[20pt]
+\small\textcolor{muted}{Code \& data: \texttt{github.com/Huy1902/VDT\_Textsum}}
+\end{frame}
+
+\end{document}
