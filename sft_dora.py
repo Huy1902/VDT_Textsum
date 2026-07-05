@@ -1,32 +1,3 @@
-"""
-DoRA + NEFTune SFT for controllable Vietnamese text summarization.
-
-Fine-tunes Qwen3 on Kaggle T4×2 GPUs using:
-  - 4-bit NF4 quantization   (bitsandbytes)
-  - DoRA adapters             (peft, use_dora=True)
-  - NEFTune noise             (neftune_noise_alpha=5.0)
-  - SFTTrainer                (trl)
-  - Completion-only loss      (masks system+user tokens)
-  - Sequence packing          (BFD strategy)
-
-Counterpart: sft_qlora.py uses vanilla LoRA without NEFTune.
-Run both and compare via W&B.
-
-References
-----------
-  DoRA    : Liu et al., "DoRA: Weight-Decomposed Low-Rank Adaptation" (ICML 2024)
-  NEFTune : Jain et al., "NEFTune: Noisy Embeddings Improve Instruction Finetuning" (ICLR 2024)
-  QLoRA   : Dettmers et al., "QLoRA: Efficient Finetuning of Quantized LLMs" (NeurIPS 2023)
-  LoRA    : Hu et al., "LoRA: Low-Rank Adaptation of Large Language Models" (ICLR 2022)
-
-Usage
------
-  # CPU dry-run (verifies shapes + syntax locally)
-  python sft_dora.py --model-size 0.6b --dry-run
-
-  # Full Kaggle training on T4×2
-  accelerate launch --num_processes 2 sft_dora.py --model-size 4b
-"""
 
 import os
 import argparse

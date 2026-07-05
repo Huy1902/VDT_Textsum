@@ -1,30 +1,3 @@
-"""
-QLoRA SFT for controllable Vietnamese text summarization.
-
-Fine-tunes Qwen3 on Kaggle T4×2 GPUs using:
-  - 4-bit NF4 quantization   (bitsandbytes / QLoRA)
-  - LoRA adapters             (peft, use_dora=False)
-  - SFTTrainer                (trl)
-  - Completion-only loss      (masks system+user tokens)
-  - Sequence packing          (BFD strategy)
-
-Counterpart: sft_dora.py uses DoRA + NEFTune instead.
-Run both and compare via W&B.
-
-References
-----------
-  QLoRA : Dettmers et al., "QLoRA: Efficient Finetuning of Quantized LLMs" (NeurIPS 2023)
-  LoRA  : Hu et al., "LoRA: Low-Rank Adaptation of Large Language Models" (ICLR 2022)
-  SFT   : Ouyang et al., "Training language models to follow instructions" (NeurIPS 2022)
-
-Usage
------
-  # CPU dry-run (verifies shapes + syntax locally)
-  python sft_qlora.py --model-size 0.6b --dry-run
-
-  # Full Kaggle training on T4×2
-  accelerate launch --num_processes 2 sft_qlora.py --model-size 4b
-"""
 
 import os
 import argparse

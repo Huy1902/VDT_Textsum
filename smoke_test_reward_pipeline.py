@@ -1,15 +1,3 @@
-"""
-smoke_test_reward_pipeline.py — End-to-end sanity check for the GRPO reward pipeline.
-
-Runs a single fake batch through the full reward computation path without
-loading any real models. Stubs the style classifier with fake softmax probs.
-Prints a readable table with per-completion reward components and advantages.
-
-Run with:
-    conda run -n textsum python smoke_test_reward_pipeline.py
-
-Expected output: no errors, table with 5 rows, advantages column present.
-"""
 
 import sys
 import numpy as np

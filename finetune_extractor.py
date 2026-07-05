@@ -1,26 +1,3 @@
-"""
-finetune_extractor.py
-──────────────────────
-Fine-tune Qwen2.5-0.5B-Instruct (or any Qwen causal LM) as the Extractor stage
-of the Classify → Extract → Abstract pipeline.
-
-Task: given a Vietnamese source text + style hint, output the structural
-sequence and 2-3 key extracted sentences (<plan> block).
-
-Data: master_data/extractor_dataset/{train,val}.jsonl
-Schema: {"messages": [system, user, assistant], "style_key": ..., ...}
-
-Training recipe (Kaggle / consumer GPU):
-  - 4-bit NF4 QLoRA  (bitsandbytes + peft)
-  - completion-only loss  (assistant turn only)
-  - W&B logging
-
-Usage:
-  python finetune_extractor.py --dry-run        # CPU sanity check
-  python finetune_extractor.py                  # full training
-  accelerate launch --num_processes 2 finetune_extractor.py
-  python finetune_extractor.py --no-wandb
-"""
 
 import os
 import argparse
@@ -110,7 +87,7 @@ def main():
         print(f"  GPU  : {torch.cuda.device_count()} × {torch.cuda.get_device_name(0)}")
     print("=" * 64)
 
-    # ── 1. Tokenizer ──────────────────────────────────────────────────
+    # Model & Tokenizer
     print("\n[1/6] Loading tokenizer …")
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if tokenizer.pad_token is None:
@@ -268,6 +245,7 @@ def main():
         ddp_find_unused_parameters=False,
     )
 
+    # ── 7. Initialize Trainer ─────────────────────────────────────────
     trainer = SFTTrainer(
         model=model,
         args=training_args,
@@ -281,7 +259,7 @@ def main():
     total_p     = sum(p.numel() for p in trainer.model.parameters())
     print(f"  Trainable: {trainable_p:,} / {total_p:,}  ({100 * trainable_p / total_p:.2f}%)\n")
 
-    # ── Train ─────────────────────────────────────────────────────────
+    # ── 8. Train ──────────────────────────────────────────────────────
     print("Starting training …\n")
     result = trainer.train()
 
@@ -293,7 +271,7 @@ def main():
         print(f"{'=' * 64}")
         return
 
-    # ── Save ──────────────────────────────────────────────────────────
+    # ── 9. Save ───────────────────────────────────────────────────────
     adapter_dir = os.path.join(args.output_dir, "final_adapter")
     trainer.save_model(adapter_dir)
     tokenizer.save_pretrained(adapter_dir)

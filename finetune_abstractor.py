@@ -1,28 +1,3 @@
-"""
-finetune_abstractor.py
-───────────────────────
-Fine-tune Qwen2.5-0.5B-Instruct as the Abstractor stage of the
-Classify → Extract → Abstract pipeline.
-
-Task: given style + structure sequence + <plan> key sentences + source text,
-generate a structurally-tagged abstractive summary (<summary> block).
-
-Data: master_data/abstractor_dataset/{train,val}.jsonl
-Schema: {"messages": [system, user, assistant], "style_key": ..., ...}
-
-Key differences from finetune_extractor.py:
-  - Longer max_seq_len (source text is included in user turn)
-  - sequence packing DISABLED (user turn is already long)
-  - slightly lower LR (abstraction is harder than extraction)
-  - DoRA (weight-decomposed LoRA) by default for better quality
-
-Usage:
-  python finetune_abstractor.py --dry-run        # CPU sanity check
-  python finetune_abstractor.py                  # full training
-  accelerate launch --num_processes 2 finetune_abstractor.py
-  python finetune_abstractor.py --no-dora        # plain LoRA
-  python finetune_abstractor.py --no-wandb
-"""
 
 import os
 import argparse
@@ -67,17 +42,13 @@ def parse_args():
     p.add_argument("--val-path",     type=str,
                    default=os.path.join(DATA_DIR, "val.jsonl"))
 
-    # Training — abstractor needs a longer context window
+    # Training
     p.add_argument("--epochs",       type=int,   default=3)
-    p.add_argument("--lr",           type=float, default=1e-4,
-                   help="Lower than extractor; abstractive generation is harder")
+    p.add_argument("--lr",           type=float, default=1e-4)
     p.add_argument("--warmup-ratio", type=float, default=0.05)
-    p.add_argument("--max-seq-len",  type=int,   default=1536,
-                   help="Source text + plan + summary; longer than extractor")
-    p.add_argument("--batch-size",   type=int,   default=1,
-                   help="Keep small; user turn is long")
-    p.add_argument("--grad-accum",   type=int,   default=16,
-                   help="Compensates for small batch; effective batch = 16")
+    p.add_argument("--max-seq-len",  type=int,   default=1536)
+    p.add_argument("--batch-size",   type=int,   default=1)
+    p.add_argument("--grad-accum",   type=int,   default=16)
     p.add_argument("--logging-steps",type=int,   default=20)
     p.add_argument("--eval-steps",   type=int,   default=200)
     p.add_argument("--save-steps",   type=int,   default=200)
@@ -102,7 +73,7 @@ def parse_args():
 # ──────────────────────────────────────────────────────────────────────
 
 def log_length_stats(dataset_split, tokenizer, max_seq_len: int, name: str = "train"):
-    """Print token-length percentiles to detect truncation risk."""
+    """Print token-length percentiles."""
     lengths = [len(tokenizer.encode(ex["text"])) for ex in dataset_split.select(
         range(min(200, len(dataset_split)))
     )]
@@ -138,10 +109,10 @@ def main():
     print(f"  Mode : {'DRY-RUN (CPU, 4 rows, 1 step)' if is_dry else 'FULL'}")
     if has_cuda:
         print(f"  GPU  : {torch.cuda.device_count()} × {torch.cuda.get_device_name(0)}")
-    print(f"  max_seq_len={args.max_seq_len}  (source text included in context)")
+    print(f"  max_seq_len={args.max_seq_len}")
     print("=" * 64)
 
-    # ── 1. Tokenizer ──────────────────────────────────────────────────
+    # Model & Tokenizer
     print("\n[1/6] Loading tokenizer …")
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if tokenizer.pad_token is None:
@@ -221,7 +192,7 @@ def main():
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         target_modules="all-linear",
-        use_dora=not args.no_dora,          # DoRA by default
+        use_dora=not args.no_dora,
         task_type="CAUSAL_LM",
     )
 
@@ -251,22 +222,17 @@ def main():
     training_args = SFTConfig(
         output_dir=args.output_dir,
         max_length=args.max_seq_len,
-        # Packing off: user turn already contains source text (~500-1000 tokens)
-        # packing would fragment the long context and corrupt structure tags
         packing=False,
         dataset_text_field="text",
-        completion_only_loss=True,           # loss on assistant turn (<summary>) only
+        completion_only_loss=True,
 
-        # Steps / epochs
         num_train_epochs=1 if is_dry else args.epochs,
         max_steps=1 if is_dry else -1,
 
-        # Batch — abstractor needs very small batch due to long context
         per_device_train_batch_size=1 if is_dry else args.batch_size,
         per_device_eval_batch_size=1,
         gradient_accumulation_steps=1 if is_dry else args.grad_accum,
 
-        # Optimizer
         optim="adamw_torch" if is_dry else "paged_adamw_8bit",
         learning_rate=args.lr,
         warmup_ratio=args.warmup_ratio,
@@ -274,13 +240,11 @@ def main():
         lr_scheduler_type="cosine",
         max_grad_norm=0.3,
 
-        # Precision
         fp16=False if is_dry else (has_cuda and True),
         bf16=False,
         gradient_checkpointing=False if is_dry else True,
         gradient_checkpointing_kwargs=None if is_dry else {"use_reentrant": False},
 
-        # Logging / eval / save
         logging_strategy="steps",
         logging_steps=1 if is_dry else args.logging_steps,
         eval_strategy="no" if is_dry else "steps",
@@ -292,7 +256,6 @@ def main():
         metric_for_best_model="eval_loss",
         greater_is_better=False,
 
-        # Misc
         seed=args.seed,
         report_to="none" if (is_dry or not use_wandb) else "wandb",
         dataloader_num_workers=0 if is_dry else 2,
@@ -301,6 +264,7 @@ def main():
         ddp_find_unused_parameters=False,
     )
 
+    # ── 7. Initialize Trainer ─────────────────────────────────────────
     trainer = SFTTrainer(
         model=model,
         args=training_args,
@@ -310,7 +274,6 @@ def main():
         processing_class=tokenizer,
     )
 
-    # Recast any bf16 trainable params to fp32 (T4 doesn't support bf16 training)
     if has_cuda and not is_dry:
         recast = []
         for name, param in trainer.model.named_parameters():
@@ -324,7 +287,7 @@ def main():
     total_p     = sum(p.numel() for p in trainer.model.parameters())
     print(f"  Trainable: {trainable_p:,} / {total_p:,}  ({100 * trainable_p / total_p:.2f}%)\n")
 
-    # ── Train ─────────────────────────────────────────────────────────
+    # ── 8. Train ──────────────────────────────────────────────────────
     print("Starting training …\n")
     result = trainer.train()
 
@@ -336,7 +299,7 @@ def main():
         print(f"{'=' * 64}")
         return
 
-    # ── Save ──────────────────────────────────────────────────────────
+    # ── 9. Save ───────────────────────────────────────────────────────
     adapter_dir = os.path.join(args.output_dir, "final_adapter")
     trainer.save_model(adapter_dir)
     tokenizer.save_pretrained(adapter_dir)

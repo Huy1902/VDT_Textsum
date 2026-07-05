@@ -1,31 +1,3 @@
-"""
-convert_to_sharegpt.py
-──────────────────────
-Convert extractor_dataset & abstractor_dataset from the internal
-OpenAI-messages format to ShareGPT format, ready for online fine-tuning
-platforms (LLaMA-Factory, Unsloth, Axolotl, etc.).
-
-ShareGPT schema
----------------
-{
-  "conversations": [
-    {"from": "system",  "value": "..."},   # optional but recommended
-    {"from": "human",   "value": "..."},
-    {"from": "gpt",     "value": "..."}
-  ],
-  # optional metadata kept as top-level keys
-  "style_key": "...",
-  "domain":    "..."
-}
-
-Usage
------
-  python convert_to_sharegpt.py                    # convert both datasets
-  python convert_to_sharegpt.py --dataset extractor
-  python convert_to_sharegpt.py --dataset abstractor
-  python convert_to_sharegpt.py --split train      # only train split
-  python convert_to_sharegpt.py --output-dir sharegpt_data
-"""
 
 import os
 import json

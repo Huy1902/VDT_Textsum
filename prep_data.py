@@ -1,20 +1,3 @@
-"""
-SFT data synthesis for Vietnamese text summarization.
-
-Goal: maximize summarization capability of the fine-tuned model.
-
-Pipeline (1 source → 1 training sample):
-  1. Load all available source texts from native domain datasets.
-  2. Heuristic rule-based structure tagging (no classifier needed).
-  3. Single Qwen3-32B call → <plan>{key_sentences}</plan><summary>{summary}</summary>
-  4. Cosine-similarity filter (faithfulness quality gate).
-  5. Format into HF TRL messages, split train/test, save.
-
-Output format:
-  system:    planning-aware summarization system prompt
-  user:      [Văn phong gốc / Cấu trúc gốc] + source_text
-  assistant: <plan>...</plan><summary>...</summary>
-"""
 
 import os
 import re
@@ -33,9 +16,7 @@ from sklearn.metrics.pairwise import cosine_similarity as sk_cosine
 
 load_dotenv()
 
-# ──────────────────────────────────────────────
-# Configuration
-# ──────────────────────────────────────────────
+# ── Configuration ──────────────────────────────────────────────
 
 DATASET_ROOT = os.path.join(os.path.dirname(__file__), "dataset")
 OUTPUT_DIR   = os.path.join(os.path.dirname(__file__), "sft_v3")
@@ -72,9 +53,7 @@ STYLE_DISPLAY = {
 client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
 
 
-# ──────────────────────────────────────────────
-# 1. Dataset Loaders
-# ──────────────────────────────────────────────
+# ── 1. Dataset Loaders ──────────────────────────────────────────
 
 def clean_text(text: str) -> str:
     if not text:
@@ -164,9 +143,7 @@ def load_social() -> list[dict]:
     return records
 
 
-# ──────────────────────────────────────────────
-# 2. Rule-Based Origin Structure Tagger
-# ──────────────────────────────────────────────
+# ── 2. Rule-Based Origin Structure Tagger ───────────────────────
 #
 # Typology (per build-order step 2):
 #   báo_chí    → inverted-pyramid
@@ -235,9 +212,7 @@ def tag_structure(text: str, style: str) -> str:
     return default  # mạng_xã_hội → chronological-narrative
 
 
-# ──────────────────────────────────────────────
-# 3. System & User Prompt Templates
-# ──────────────────────────────────────────────
+# ── 3. System & User Prompt Templates ───────────────────────────
 
 SYSTEM_PROMPT = (
     "Bạn là một trợ lý AI chuyên tóm tắt văn bản tiếng Việt. "
@@ -280,9 +255,7 @@ def parse_plan_summary(text: str) -> tuple[str, str]:
     return plan, summ
 
 
-# ──────────────────────────────────────────────
-# 4. LLM API Call (single-pass)
-# ──────────────────────────────────────────────
+# ── 4. LLM API Call (single-pass) ───────────────────────────────
 
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=30))
 async def call_plan_and_summarize(user_message: str) -> str:
@@ -304,9 +277,7 @@ async def call_plan_and_summarize(user_message: str) -> str:
     return strip_thinking(raw)
 
 
-# ──────────────────────────────────────────────
-# 5. Async Summarization Loop
-# ──────────────────────────────────────────────
+# ── 5. Async Summarization Loop ─────────────────────────────────
 
 async def process_record(
     rec: dict,
@@ -401,9 +372,7 @@ async def summarize_dataset(
     return results
 
 
-# ──────────────────────────────────────────────
-# 6. Format for HF TRL
-# ──────────────────────────────────────────────
+# ── 6. Format for HF TRL ────────────────────────────────────────
 
 def format_trl_messages(rec: dict) -> dict:
     """Produce the HF TRL messages record in the <plan>/<summary> format."""
@@ -430,9 +399,7 @@ def format_trl_messages(rec: dict) -> dict:
     }
 
 
-# ──────────────────────────────────────────────
-# 7. Schema Validation
-# ──────────────────────────────────────────────
+# ── 7. Schema Validation ────────────────────────────────────────
 
 def validate_schema(path: str, expect_assistant: bool = True) -> bool:
     """Quick structural check on a saved JSONL file."""
@@ -464,9 +431,7 @@ def validate_schema(path: str, expect_assistant: bool = True) -> bool:
     return ok
 
 
-# ──────────────────────────────────────────────
-# 8. Main Pipeline
-# ──────────────────────────────────────────────
+# ── 8. Main Pipeline ────────────────────────────────────────────
 
 async def main():
     import argparse

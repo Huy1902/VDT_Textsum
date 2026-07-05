@@ -1,29 +1,3 @@
-"""
-split_master_dataset.py
-────────────────────────
-Reads master_data/master_dataset.jsonl and produces three task-specific
-datasets, each with a stratified train / val split.
-
-Output (written to master_data/):
-  classifier_dataset/
-    train.jsonl   {"text": ..., "label": int}
-    val.jsonl
-  extractor_dataset/
-    train.jsonl   ChatML messages for Qwen2.5-0.5B extractor SFT
-    val.jsonl
-  abstractor_dataset/
-    train.jsonl   ChatML messages for Qwen2.5-0.5B abstractor SFT + GRPO
-    val.jsonl
-
-Label map (Dataset 1):
-  0 = Báo chí     1 = Chính luận   2 = Khoa học
-  3 = Hành chính  4 = Sinh hoạt
-
-Usage:
-  python split_master_dataset.py                      # default 90/10 split
-  python split_master_dataset.py --val-ratio 0.15
-  python split_master_dataset.py --input path/to/custom_master.jsonl
-"""
 
 import os
 import json
@@ -70,7 +44,6 @@ ABSTRACTOR_SYSTEM = (
 # ──────────────────────────────────────────────────────────────────────
 
 def make_classifier_record(rec: dict) -> list[dict]:
-    """{"text": text, "label": int} for both source_text and abstractive_summary"""
     label = LABEL_MAP.get(rec.get("style_key", ""))
     if label is None:
         return []
@@ -100,11 +73,6 @@ def make_classifier_record(rec: dict) -> list[dict]:
 
 
 def make_extractor_record(rec: dict) -> dict | None:
-    """
-    ChatML for the Extractor model.
-    User: [Văn phong] + source text
-    Assistant: [Cấu trúc] + <plan> block
-    """
     origin_style  = rec.get("origin_style", "")
     target_struct = rec.get("target_structure", "")
     source_text   = rec.get("source_text", "")
@@ -136,11 +104,6 @@ def make_extractor_record(rec: dict) -> dict | None:
 
 
 def make_abstractor_record(rec: dict) -> dict | None:
-    """
-    ChatML for the Abstractor model.
-    User: style + structure + <plan> + source text
-    Assistant: <summary> block with structural tags
-    """
     origin_style     = rec.get("origin_style", "")
     target_struct    = rec.get("target_structure", "")
     key_sentences    = rec.get("key_sentences", "")

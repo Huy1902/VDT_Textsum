@@ -1,44 +1,3 @@
-"""
-generate_master_dataset.py
-──────────────────────────
-Oracle Teacher pipeline: Qwen3-32B processes raw Vietnamese articles and
-produces a "Master JSON" dataset containing BOTH:
-  1. Extracted key sentences  → for training the Structure-Extract model
-  2. Structurally-tagged abstractive summary → for training the Abstractive-Summarize model
-
-Pipeline:
-  1. Load raw texts from native domain datasets (re-uses prep_data.py loaders).
-  2. For each record, build a structured prompt (5-style schema) and call Qwen3-32B.
-  3. Parse JSON response → validate all required fields.
-  4. Cosine-similarity faithfulness gate.
-  5. Save master_dataset.jsonl  (one line per record, full metadata).
-
-Output schema (each JSONL line):
-{
-  "source_text":          str,   # original article (truncated)
-  "origin_style":         str,   # detected style label (display name)
-  "style_key":            str,   # internal key e.g. "báo_chí"
-  "domain":               str,   # source dataset
-  "target_structure":     str,   # e.g. "Tiêu điểm | Bối cảnh | Chi tiết"
-  "key_sentences":        str,   # <plan>\\n1. ...\\n2. ...\\n</plan>
-  "abstractive_summary":  str,   # <summary>\\n[Tag]: ...\\n</summary>
-  "similarity":           float, # faithfulness score
-
-  # ── Downstream-ready splits ──────────────────────────────────────────
-  # For Extract-finetune model:
-  "extract_input":        str,   # source_text
-  "extract_output":       str,   # key_sentences (the <plan> block)
-
-  # For Abstractive-finetune model:
-  "abstract_input":       str,   # style + structure + plan + source_text
-  "abstract_output":      str,   # abstractive_summary (the <summary> block)
-}
-
-Usage:
-  python generate_master_dataset.py              # full run
-  python generate_master_dataset.py --dry-run    # 1 sample only (test)
-  python generate_master_dataset.py --concurrency 20 --max-per-style 500
-"""
 
 import os
 import re
@@ -107,9 +66,7 @@ STYLE_STRUCTURE = {
 
 client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
 
-# ──────────────────────────────────────────────────────────────────────
-# 1. Dataset Loaders  (adapted from prep_data.py)
-# ──────────────────────────────────────────────────────────────────────
+# ── 1. Dataset Loaders ────────────────────────────────────────────────
 
 def clean_text(text: str) -> str:
     if not text:
@@ -201,9 +158,7 @@ def load_social() -> list[dict]:
     return records
 
 
-# ──────────────────────────────────────────────────────────────────────
-# 2. Prompt Construction
-# ──────────────────────────────────────────────────────────────────────
+# ── 2. Prompt Construction ────────────────────────────────────────────
 
 SYSTEM_MESSAGE = (
     "Bạn là một chuyên gia ngôn ngữ học tiếng Việt. "
@@ -239,9 +194,7 @@ def build_user_message(raw_text: str) -> str:
     return USER_TEMPLATE.format(raw_text=raw_text)
 
 
-# ──────────────────────────────────────────────────────────────────────
-# 3. API Call + JSON Parsing
-# ──────────────────────────────────────────────────────────────────────
+# ── 3. API Call + JSON Parsing ────────────────────────────────────────
 
 def strip_thinking(text: str) -> str:
     """Remove Qwen3 <think>...</think> chain-of-thought blocks."""
@@ -256,10 +209,7 @@ def strip_markdown_fence(text: str) -> str:
 
 
 def parse_oracle_response(raw: str) -> Optional[dict]:
-    """
-    Parse the JSON emitted by the Oracle Teacher.
-    Returns None if required fields are missing or JSON is malformed.
-    """
+    """Parse the JSON emitted by the Oracle."""
     clean = strip_markdown_fence(raw)
     try:
         obj = json.loads(clean)
@@ -300,16 +250,10 @@ async def call_oracle(user_message: str) -> str:
     return strip_thinking(raw)
 
 
-# ──────────────────────────────────────────────────────────────────────
-# 4. Per-Record Processing
-# ──────────────────────────────────────────────────────────────────────
+# ── 4. Per-Record Processing ──────────────────────────────────────────
 
 async def process_record(rec: dict, sem: asyncio.Semaphore) -> Optional[dict]:
-    """
-    Full pipeline for a single record:
-      raw_text → Oracle call → parse JSON → enrich with downstream splits.
-    Returns None on any failure.
-    """
+    """Full pipeline for a single record. Returns None on failure."""
     async with sem:
         try:
             user_msg = build_user_message(rec["source_text"])
@@ -382,9 +326,7 @@ async def process_record(rec: dict, sem: asyncio.Semaphore) -> Optional[dict]:
             return None
 
 
-# ──────────────────────────────────────────────────────────────────────
-# 5. Async Generation Loop with Faithfulness Filter
-# ──────────────────────────────────────────────────────────────────────
+# ── 5. Async Generation Loop ──────────────────────────────────────────
 
 async def generate_master(
     records: list[dict],
@@ -392,12 +334,7 @@ async def generate_master(
     concurrency: int = 30,
     max_per_style: Optional[int] = None,
 ) -> list[dict]:
-    """
-    Core generation loop.
-    - Applies optional per-style hard cap.
-    - Runs API calls concurrently under a semaphore.
-    - Applies cosine-similarity faithfulness gate (source ↔ summary).
-    """
+    """Core generation loop with similarity filter."""
     sem = asyncio.Semaphore(concurrency)
     random.shuffle(records)
 
@@ -443,9 +380,7 @@ async def generate_master(
     return results
 
 
-# ──────────────────────────────────────────────────────────────────────
-# 6. Schema Validation
-# ──────────────────────────────────────────────────────────────────────
+# ── 6. Schema Validation ──────────────────────────────────────────────
 
 REQUIRED_FIELDS = [
     "source_text", "origin_style", "style_key", "domain",
@@ -486,9 +421,7 @@ def validate_master(path: str, n_check: int = 3) -> bool:
     return ok
 
 
-# ──────────────────────────────────────────────────────────────────────
-# 7. Main
-# ──────────────────────────────────────────────────────────────────────
+# ── 7. Main ───────────────────────────────────────────────────────────
 
 async def main():
     import argparse

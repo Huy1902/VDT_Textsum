@@ -1,22 +1,3 @@
-"""
-generate_plans.py — One-off offline script to pre-generate <plan> blocks
-using the frozen Model 2 (Extractor) over the GRPO prompt pool.
-
-Run ONCE before starting GRPO training. Results are cached to disk as JSONL.
-This script MUST NOT be called inside the GRPO training loop.
-
-Usage:
-    conda run -n textsum python generate_plans.py \
-        --input sft_style_data/grpo_prompts.jsonl \
-        --output sft_style_data/grpo_prompts_with_plans.jsonl \
-        --extractor-path extractor \
-        --batch-size 4
-
-Requirements:
-    - sentencepiece (for Qwen tokenizer)  → pip install sentencepiece
-    - protobuf                            → pip install protobuf
-    Both are now listed in requirements_sft.txt.
-"""
 
 import os
 import json

@@ -1,29 +1,3 @@
-"""
-finetune_classifier.py
-──────────────────────
-Fine-tune XLM-RoBERTa (default) or PhoBERT for 5-class Vietnamese style
-classification on the master-pipeline classifier_dataset.
-
-Data source (produced by split_master_dataset.py):
-  master_data/classifier_dataset/train.jsonl  → {"text": str, "label": int}
-  master_data/classifier_dataset/val.jsonl
-
-Label map (fixed, matches split_master_dataset.py):
-  0 = Báo chí     1 = Chính luận   2 = Khoa học
-  3 = Hành chính  4 = Sinh hoạt
-
-Checkpoint is saved to:
-  classifier_checkpoints/best_<model>/
-
-W&B logging is enabled by default (--no-wandb to disable).
-
-Usage:
-  python finetune_classifier.py                     # XLM-R, 5 epochs
-  python finetune_classifier.py --model phobert
-  python finetune_classifier.py --dry-run           # CPU sanity check
-  python finetune_classifier.py --epochs 10 --lr 1e-5 --batch-size 16
-  python finetune_classifier.py --no-wandb          # disable W&B logging
-"""
 
 import os
 import json

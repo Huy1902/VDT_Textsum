@@ -1,36 +1,3 @@
-"""
-evaluate_benchmarks.py
-──────────────────────
-Evaluate the Classify → Extract → Abstract pipeline on **official**
-Vietnamese summarization benchmark datasets for standardised comparison
-against published SOTA results (ViT5, BARTpho, mBART, mT5).
-
-Supported benchmarks:
-  1. VietNews  — single-doc abstractive (22,644 test samples, word-segmented)
-  2. WikiLingua — single-doc abstractive (3,902 test samples, raw Vietnamese)
-
-Metrics: ROUGE-1/2/L, BLEU, chrF, METEOR, BERTScore, TER
-
-Usage:
-  # VietNews (random 2000 samples)
-  python evaluate_benchmarks.py --benchmark vietnews --num-samples 2000
-
-  # WikiLingua (all 3902 samples)
-  python evaluate_benchmarks.py --benchmark wikilingua
-
-  # Both benchmarks, custom adapter
-  python evaluate_benchmarks.py --benchmark all \\
-      --abstractor-path grpo_adapter \\
-      --num-samples 1000
-
-  # Quick smoke test
-  python evaluate_benchmarks.py --benchmark vietnews --num-samples 10
-
-Kaggle / Colab:
-  Datasets are auto-downloaded from their original sources if not found locally:
-    - VietNews : git clone https://github.com/ThanhChinhBK/vietnews.git
-    - WikiLingua: HuggingFace datasets  GEM/wiki_lingua (Vietnamese split)
-"""
 
 import os
 import re

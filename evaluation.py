@@ -1,27 +1,3 @@
-"""
-Baseline Evaluation — Pre-finetune Performance
-================================================
-Evaluates the base model (no LoRA adapter) on val/test splits and logs
-ROUGE + perplexity metrics to W&B. Run this BEFORE SFT training to
-establish a baseline to compare against.
-
-Usage
------
-  # Evaluate Qwen3-0.6B-base on val set
-  python evaluate.py --model_name Qwen/Qwen3-0.6B-base
-
-  # Evaluate Qwen3-4B-base on test set with more samples
-  python evaluate.py \
-      --model_name Qwen/Qwen3-4B-base \
-      --split sft_test \
-      --num_samples 200
-
-  # Evaluate a finetuned adapter
-  python evaluate.py \
-      --model_name Qwen/Qwen3-4B-base \
-      --adapter_path ./checkpoints/qwen3-sft-dora/final_adapter \
-      --wandb_run_name eval-sft-epoch3
-"""
 
 import os
 import argparse
@@ -42,13 +18,13 @@ from rouge_score import rouge_scorer
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Evaluate summarization model (baseline or finetuned)")
+    p = argparse.ArgumentParser(description="Evaluate summarization model")
 
     # Model
     p.add_argument("--model_name", type=str, default="Qwen/Qwen3-4B-base",
                     help="HuggingFace base model ID")
     p.add_argument("--adapter_path", type=str, default=None,
-                    help="Path to LoRA adapter. If None, evaluates the raw base model.")
+                    help="Path to LoRA adapter.")
 
     # Data
     p.add_argument("--data_dir", type=str, default="sft_style_data",
@@ -72,7 +48,7 @@ def parse_args():
 
     # W&B
     p.add_argument("--wandb_project", type=str, default="vdt-textsum-sft",
-                    help="W&B project (same project as SFT for comparison)")
+                    help="W&B project name")
     p.add_argument("--wandb_run_name", type=str, default=None)
 
     # Misc
@@ -84,19 +60,18 @@ def parse_args():
 
 
 def load_model_and_tokenizer(args):
-    """Load base model (optionally with LoRA adapter). Auto-detects CPU/GPU."""
+    """Load base model (optionally with LoRA adapter)."""
     HAS_CUDA = torch.cuda.is_available()
 
     if not HAS_CUDA:
-        print("⚠ No CUDA GPU detected — running on CPU (pipeline check mode)")
-        args.use_4bit = False  # bitsandbytes requires CUDA
+        print("⚠ No CUDA GPU detected — running on CPU")
+        args.use_4bit = False
 
     bnb_config = None
     if args.use_4bit and HAS_CUDA:
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            # Use fp16 compute dtype — T4 has 65 TFLOPS fp16 vs 8.1 TFLOPS fp32.
             bnb_4bit_compute_dtype=torch.float16,
             bnb_4bit_use_double_quant=True,
         )
@@ -107,7 +82,7 @@ def load_model_and_tokenizer(args):
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"  # left-pad for generation
+    tokenizer.padding_side = "left"
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model_name,
@@ -127,11 +102,7 @@ def load_model_and_tokenizer(args):
 
 
 def compute_perplexity(model, tokenizer, examples, max_length=1536, batch_size=1):
-    """Compute perplexity on the full (input + target) sequences.
-
-    This measures how well the model predicts the target tokens given the input,
-    which is a good proxy for language modeling quality.
-    """
+    """Compute perplexity on sequence pairs."""
     total_loss = 0.0
     total_tokens = 0
 
@@ -156,7 +127,6 @@ def compute_perplexity(model, tokenizer, examples, max_length=1536, batch_size=1
 
         with torch.no_grad():
             outputs = model(**encodings, labels=encodings["input_ids"])
-            # outputs.loss is the mean cross-entropy per token
             num_tokens = (encodings["attention_mask"]).sum().item()
             total_loss += outputs.loss.item() * num_tokens
             total_tokens += num_tokens
@@ -167,7 +137,7 @@ def compute_perplexity(model, tokenizer, examples, max_length=1536, batch_size=1
 
 
 def generate_summaries(model, tokenizer, examples, max_new_tokens=256, max_input_length=1280):
-    """Generate summaries for a list of examples."""
+    """Generate summary predictions."""
     predictions = []
 
     for ex in tqdm(examples, desc="Generating summaries"):
@@ -179,7 +149,6 @@ def generate_summaries(model, tokenizer, examples, max_new_tokens=256, max_input
             return_dict=True,
             return_tensors="pt",
         )
-        # Truncate if too long
         input_ids = inputs["input_ids"][:, :max_input_length].to(model.device)
         attention_mask = inputs["attention_mask"][:, :max_input_length].to(model.device)
 
@@ -196,13 +165,12 @@ def generate_summaries(model, tokenizer, examples, max_new_tokens=256, max_input
         generated_ids = outputs[0][input_ids.shape[-1]:]
         prediction = tokenizer.decode(generated_ids, skip_special_tokens=True)
         predictions.append(prediction)
-        print("prediction", prediction)
 
     return predictions
 
 
 def compute_all_metrics(predictions, references):
-    """Compute ROUGE and 5 popular metrics: BLEU, CHRF, METEOR, BERTScore, and TER."""
+    """Computes ROUGE, BLEU, CHRF, METEOR, BERTScore, and TER."""
     results = {}
     print("Computing metrics...")
 
@@ -224,31 +192,26 @@ def compute_all_metrics(predictions, references):
     try:
         import evaluate
         # 2. BLEU
-        print("Computing BLEU...")
         bleu = evaluate.load("bleu")
         bleu_res = bleu.compute(predictions=predictions, references=references)
         results["bleu"] = bleu_res["bleu"] * 100
 
         # 3. CHRF
-        print("Computing CHRF...")
         chrf = evaluate.load("chrf")
         chrf_res = chrf.compute(predictions=predictions, references=references)
         results["chrf"] = chrf_res["score"]
 
         # 4. METEOR
-        print("Computing METEOR...")
         meteor = evaluate.load("meteor")
         meteor_res = meteor.compute(predictions=predictions, references=references)
         results["meteor"] = meteor_res["meteor"] * 100
 
         # 5. BERTScore
-        print("Computing BERTScore...")
         bertscore = evaluate.load("bertscore")
         bs_res = bertscore.compute(predictions=predictions, references=references, lang="vi")
         results["bertscore_f1"] = (sum(bs_res["f1"]) / len(bs_res["f1"])) * 100
         
-        # 6. TER (Translation Edit Rate)
-        print("Computing TER...")
+        # 6. TER
         ter = evaluate.load("ter")
         ter_res = ter.compute(predictions=predictions, references=references)
         results["ter"] = ter_res["score"]

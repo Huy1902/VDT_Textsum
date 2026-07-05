@@ -1,27 +1,3 @@
-"""
-test_qualitative.py
-────────────────────
-Qualitative inspection of the Extractor and Abstractor models
-side-by-side with ground truth from master_dataset.jsonl.
-
-Shows, for each val sample:
-  ─ Source text (truncated)
-  ─ GT style / structure / key_sentences / abstractive_summary
-  ─ Extractor raw output  → parsed [Cấu trúc] + key sentences
-  ─ Abstractor raw output → final summary
-
-Lets you quickly spot:
-  • Does the extractor produce the correct structure tag?
-  • Are the key sentences actually in the source text?
-  • Is the abstractor's summary grounded in the plan?
-
-Usage:
-  python test_qualitative.py                        # 10 random val samples
-  python test_qualitative.py --num-samples 5 --style báo_chí
-  python test_qualitative.py --load-in-4bit --seed 123
-  python test_qualitative.py --extractor-only       # skip abstractor (faster)
-  python test_qualitative.py --source-text "Văn bản tùy ý ở đây..."
-"""
 
 import os, re, json, random, argparse
 from collections import defaultdict

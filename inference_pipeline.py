@@ -1,30 +1,3 @@
-"""
-inference_pipeline.py
-─────────────────────
-Full local inference for the Vietnamese Classify → Extract → Abstract pipeline.
-
-Mirrors prep_data.py but replaces every API call with local fine-tuned models:
-
-  Stage 1 — Classifier  : XLM-RoBERTa  → style label + display name + structure tag
-  Stage 2 — Extractor   : Qwen3-0.6B   → <plan>key sentences</plan>
-  Stage 3 — Abstractor  : Qwen3-0.6B   → <summary>abstractive summary</summary>
-
-Usage:
-  # Single text (interactive)
-  python inference_pipeline.py --text "Văn bản cần tóm tắt..."
-
-  # Batch from JSONL file (field: "source_text")
-  python inference_pipeline.py --input-file dataset/sample.jsonl --output-file out.jsonl
-
-  # Override model paths if your layout differs
-  python inference_pipeline.py --text "..." \\
-      --classifier-path classifier_checkpoints/best_xlmr \\
-      --extractor-path  extractor/.space/.../model.safetensors_dir \\
-      --abstractor-path abstractor/.space/.../model.safetensors_dir
-
-  # Use 4-bit quantisation to fit on a 16 GB GPU (recommended for T4)
-  python inference_pipeline.py --text "..." --load-in-4bit
-"""
 
 import os
 import re

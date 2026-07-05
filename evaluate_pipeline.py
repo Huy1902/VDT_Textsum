@@ -1,24 +1,3 @@
-"""
-evaluate_pipeline.py
-─────────────────────
-Evaluate the full Classify → Extract → Abstract pipeline against
-held-out records from master_data/master_dataset.jsonl.
-
-Val split is produced on-the-fly with the same stratified 10% logic
-as split_master_dataset.py — no pre-split files needed.
-
-Metrics computed:
-  Classifier : accuracy, macro-F1 (vs ground-truth style_key)
-  Extractor  : ROUGE-1/2/L  (generated plan vs ground-truth key_sentences)
-  Abstractor : ROUGE-1/2/L, BLEU, chrF, BERTScore  (vs abstractive_summary)
-  Pipeline   : end-to-end ROUGE on final summary
-
-Usage:
-  python evaluate_pipeline.py                        # full val set
-  python evaluate_pipeline.py --num-samples 50       # quick smoke-test
-  python evaluate_pipeline.py --load-in-4bit         # T4 / 16 GB GPU
-  python evaluate_pipeline.py --output-file eval_results/pipeline_eval.jsonl
-"""
 
 import os
 import re
@@ -76,11 +55,7 @@ _ID_TO_STYLE_KEY = _LABEL_TO_STYLE_KEY   # {0: "báo_chí", …}
 # ──────────────────────────────────────────────────────────────────────────────
 
 def load_sft_test(path: str = TEST_FILE) -> list[dict]:
-    """Load the pre-split test set that was produced by prep_data.py.
-    
-    This ensures we evaluate the multi-stage pipeline on the exact same
-    dataset as the single-pass SFT models (evaluation.py).
-    """
+    """Load the pre-split test set that was produced by prep_data.py."""
     records = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
@@ -237,7 +212,7 @@ def parse_args():
 def main():
     args = parse_args()
 
-    # ── W&B init ───────────────────────────────────────────────────────
+    # Data & Limits
     run_name = args.wandb_run_name or "eval-pipeline"
     if not args.no_wandb:
         wandb.init(
@@ -247,7 +222,6 @@ def main():
             tags=["eval", "pipeline", "classify-extract-abstract"],
         )
 
-    # ── Load test set ──────────────────────────────────────────────────
     print(f"Loading test set:")
     print(f"  File : {args.test_file}")
     val = load_sft_test(args.test_file)
@@ -263,7 +237,7 @@ def main():
             wandb.finish()
         return
 
-    # ── Load pipeline ──────────────────────────────────────────────────
+    # 2. Init Pipeline & Evaluator
     pipeline = SummarizationPipeline(
         classifier_path = args.classifier_path,
         extractor_path  = args.extractor_path,
@@ -273,7 +247,6 @@ def main():
         naturalize      = args.naturalize,
     )
 
-    # ── Per-sample evaluation ──────────────────────────────────────────
     per_sample  = []
     clf_correct = 0
     abs_rouge   = []
@@ -326,7 +299,7 @@ def main():
             "abs_rougeL":       abs_r["rougeL"],
         })
 
-    # ── Aggregate metrics ──────────────────────────────────────────────
+    # 4. Compute Metrics
     n = len(per_sample)
     clf_acc = clf_correct / n * 100
 
@@ -406,7 +379,7 @@ def main():
                 f.write(json.dumps(s, ensure_ascii=False) + "\n")
         print(f"✅  Per-sample results → {args.output_file}")
 
-    # ── W&B logging ───────────────────────────────────────────────────
+    # 5. Output & W&B Logging────
     if not args.no_wandb:
         # Log aggregate metrics
         wandb_metrics = {**metrics, **style_acc_metrics}

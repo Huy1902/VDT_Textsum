@@ -1,11 +1,3 @@
-"""
-GRPO prompt pool preparation for controllable Vietnamese text summarization.
-
-Loads raw documents from Vietnews (de-segmented) and WikiLingua that were NOT
-consumed by the SFT pipeline, samples 10,000, truncates to 1024 tokens using
-the Qwen3 tokenizer, assigns a random target style, and outputs prompt-only
-JSONL for TRL GRPO training.
-"""
 
 import os
 import json
@@ -17,9 +9,7 @@ from tqdm import tqdm
 import pandas as pd
 from transformers import AutoTokenizer
 
-# ──────────────────────────────────────────────
-# Configuration
-# ──────────────────────────────────────────────
+# ── Configuration ──────────────────────────────────────────────
 
 DATASET_ROOT = os.path.join(os.path.dirname(__file__), "dataset")
 SFT_DIR      = os.path.join(os.path.dirname(__file__), "sft_style_data")
@@ -39,9 +29,7 @@ STYLES = [
 ]
 
 
-# ──────────────────────────────────────────────
-# 1. Dataset Loaders (source-only, no summaries needed)
-# ──────────────────────────────────────────────
+# ── 1. Dataset Loaders ──────────────────────────────────────────
 
 def desegment(text: str) -> str:
     """Remove VnCoreNLP-style word segmentation (replace _ with space)."""
@@ -99,9 +87,7 @@ def load_wikilingua_all() -> list[dict]:
     return records
 
 
-# ──────────────────────────────────────────────
-# 2. SFT Exclusion Set
-# ──────────────────────────────────────────────
+# ── 2. SFT Exclusion Set ────────────────────────────────────────
 
 def _text_hash(text: str) -> str:
     """Deterministic hash of text for fast deduplication."""
@@ -133,9 +119,7 @@ def load_sft_source_hashes() -> set[str]:
     return hashes
 
 
-# ──────────────────────────────────────────────
-# 3. Tokenizer-based Truncation
-# ──────────────────────────────────────────────
+# ── 3. Tokenizer-based Truncation ───────────────────────────────
 
 def truncate_to_tokens(
     text: str,
@@ -154,9 +138,7 @@ def truncate_to_tokens(
     return tokenizer.decode(truncated_ids, skip_special_tokens=True)
 
 
-# ──────────────────────────────────────────────
-# 4. GRPO Prompt Formatting
-# ──────────────────────────────────────────────
+# ── 4. GRPO Prompt Formatting ───────────────────────────────────
 
 def format_grpo_prompt(source_text: str, style: str) -> dict:
     """Format a document as a TRL-compatible prompt-only messages record.
@@ -179,9 +161,7 @@ def format_grpo_prompt(source_text: str, style: str) -> dict:
     }
 
 
-# ──────────────────────────────────────────────
-# 5. Main Pipeline
-# ──────────────────────────────────────────────
+# ── 5. Main Pipeline ────────────────────────────────────────────
 
 def main():
     random.seed(SEED)
@@ -302,9 +282,7 @@ def main():
     print("\nDone.")
 
 
-# ──────────────────────────────────────────────
-# 6. Mock Test
-# ──────────────────────────────────────────────
+# ── 6. Mock Test ────────────────────────────────────────────────
 
 def mock_test():
     """Load the first 2 rows of sft_test.jsonl and grpo_prompts.jsonl,

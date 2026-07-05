@@ -1,32 +1,3 @@
-"""
-convert_to_alpaca.py
-─────────────────────
-Convert extractor_dataset & abstractor_dataset from the internal
-OpenAI-messages format to Alpaca format, ready for online fine-tuning
-platforms (LLaMA-Factory, Unsloth, Axolotl, etc.).
-
-Alpaca schema
--------------
-{
-  "instruction": "<system prompt>",   # system message
-  "input":       "<user message>",    # human turn
-  "output":      "<assistant reply>", # what the model should generate
-  # optional metadata
-  "style_key": "...",
-  "domain":    "..."
-}
-
-Note: Alpaca format assumes a single instruction-response pair.
-For multi-turn conversations, use ShareGPT format instead.
-
-Usage
------
-  python convert_to_alpaca.py                    # convert both datasets
-  python convert_to_alpaca.py --dataset extractor
-  python convert_to_alpaca.py --dataset abstractor
-  python convert_to_alpaca.py --split train      # only train split
-  python convert_to_alpaca.py --output-dir alpaca_data
-"""
 
 import os
 import json
