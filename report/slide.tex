@@ -1,0 +1,563 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+% ---------- Packages ----------
+\usepackage[utf8]{inputenc}
+\usepackage[T1,T5]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,array,tabularx,multirow}
+\usepackage{graphicx}
+\usepackage{adjustbox}
+\usepackage{ragged2e}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+% ---------- Theme ----------
+\usetheme{Madrid}
+\usecolortheme{lily}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\setbeamerfont{frametitle}{size=\large,series=\bfseries}
+\setbeamerfont{framesubtitle}{size=\small}
+\setbeamersize{text margin left=6mm,text margin right=6mm}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.16}
+
+% ---------- Helpers ----------
+\newcommand{\good}[1]{\textbf{#1}}
+\newcommand{\second}[1]{\underline{#1}}
+\newcommand{\smallnote}[1]{\vspace{2mm}{\scriptsize\textit{#1}}}
+\newcommand{\gain}[1]{{\scriptsize\color{teal}(+#1)}}
+\newcommand{\loss}[1]{{\scriptsize\color{red!70!black}(--#1)}}
+
+\title[Style-Aware Vietnamese Summarization]{Style-Aware Controllable Abstractive Summarization for Vietnamese Text
+with a Decomposed Pipeline and Reinforcement Learning}
+\subtitle{\href{https://github.com/Huy1902/VDT_Textsum}{Source code}}
+\author[Q.\,H.\,Nguyen \& X.\,D.\,Doan]{Quoc Huy Nguyen\inst{1} \and Xuan-Dung Doan\inst{2}}
+\institute[UET \& Viettel AI]{\inst{1} University of Engineering and Technology, VNU, Vietnam\\
+\texttt{23020082@vnu.edu.vn}
+\and
+\inst{2} Viettel Artificial Intelligence Center, Viettel Group, Vietnam\\
+\texttt{dungdx4@viettel.com.vn}}
+\date{\today}
+
+\begin{document}
+
+% ------------------------------------------------------------
+\begin{frame}
+  \titlepage
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Introduction: Text Summarization}
+\begin{itemize}
+  \item \textbf{Abstractive} summarization rewrites content in new words, unlike extractive which copies sentences.
+  \item A \textbf{pipeline} splits a complex task into simpler stages, helping small models perform better.
+  \item \textbf{Controllable} summarization lets the model follow target properties such as style and structure.
+\end{itemize}
+
+\vspace{4mm}
+\centering
+{\large What if we \textbf{combine all three ideas}?}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Introduction: Five Writing Styles And Their Structure}
+\scriptsize
+\begin{adjustbox}{width=\textwidth}
+\begin{tabular}{lll}
+\toprule
+\textbf{Style} & \textbf{Rhetorical structure} & \textbf{Section tags} \\
+\midrule
+Báo chí (Journalism) & Inverted pyramid & Tiêu điểm $\mid$ Bối cảnh $\mid$ Chi tiết \\
+Chính luận (Editorial) & Premise--Argument--Conclusion & Luận điểm $\mid$ Luận cứ $\mid$ Luận kết \\
+Khoa học (Scientific) & Problem--Analysis--Conclusion & Vấn đề $\mid$ Phân tích $\mid$ Kết luận \\
+Hành chính (Administrative) & Basis--Resolution--Execution & Căn cứ $\mid$ Quyết nghị $\mid$ Thi hành \\
+Sinh hoạt (Social media) & Situation--Development--Consequence & Tình huống $\mid$ Diễn biến $\mid$ Hệ quả \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+
+\smallnote{Each style is represented by a three-part operational scaffold; it is not assumed to be universal across all documents. The model learns to follow this structure, not just summarize content.}
+
+\vspace{2mm}
+Existing Vietnamese datasets lack style and structure labels $\Rightarrow$ we construct a \textbf{new dataset} to support training.
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Method: Pipeline Overview}
+\begin{figure}
+    \centering
+    \includegraphics[width=0.8\linewidth]{figure/pipeline.png}
+    \caption{We decompose the task into style prediction, structure extraction, and summary generation; fine-tune each stage with SFT, then apply GRPO to the abstractor for better structure alignment.}
+\end{figure}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Method: Three Decomposed Stages}
+\begin{figure}
+    \centering
+    \includegraphics[width=0.7\linewidth]{figure/stage.png}
+    \caption{We applied SFT for classifier, extractor and abstractor}
+\end{figure}
+\end{frame}
+
+\begin{frame}{Method: Two Variants of Final Summary and GRPO}
+\begin{itemize}
+    \item \textbf{Natural output}: tags removed $\rightarrow$ reads like normal text.
+    \item \textbf{Annotated output}: keeps section tags $\rightarrow$ useful for structure control and GRPO reward.
+\end{itemize}
+Annotated output is used for GRPO alignment. The composite reward:
+\small
+\[
+R = w_s r_{\text{struct}} + w_y r_{\text{style}} + w_f r_{\text{faith}} + w_m r_{\text{format}}
+\]
+\vspace{-2mm}
+\scriptsize
+\begin{adjustbox}{width=\textwidth}
+\begin{tabular}{llll}
+\toprule
+\textbf{Reward} & \textbf{What it checks} & \textbf{Range} & \textbf{Purpose} \\
+\midrule
+$r_{\text{struct}}$ & required tags, correct order, no duplicates & $[0,1]$ & follow rhetorical structure \\
+$r_{\text{style}}$ & frozen classifier probability for target style & $[0,1]$ & keep genre style \\
+$r_{\text{faith}}$ & ROUGE-1 F1 against extracted plan + copy penalty & $[0,1]$ & stay close to the plan \\
+$r_{\text{format}}$ & missing wrapper, short output, repetition & $[-1,0]$ & avoid bad formats \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\centering
+
+\end{frame}
+
+
+% ------------------------------------------------------------
+\begin{frame}{Method: Curriculum for Stable GRPO}
+\begin{columns}[T]
+\begin{column}{0.4\textwidth}
+\small
+\begin{itemize}
+  \item Early samples often miss structure.
+  \item Similar rewards give little relative signal.
+  \item Start with high structure weight.
+  \item Then move weight to style, faithfulness, and format.
+\end{itemize}
+\[
+  w_s(t)=0.70+\min\left(\frac{t}{500},1\right)(0.25-0.70)
+\]
+\end{column}
+\begin{column}{0.6\textwidth}
+\includegraphics[width=\linewidth,keepaspectratio]{figure/grpo_reward.png}
+\end{column}
+\end{columns}
+\end{frame}
+
+
+% ------------------------------------------------------------
+\begin{frame}{Method: Data Construction}
+\begin{figure}
+    \centering
+    \includegraphics[width=0.8\linewidth]{figure/data_processing.png}
+    \caption{Data construction pipeline: use human summaries when available, otherwise Qwen3-32B teacher output.}
+\end{figure}
+\end{frame}
+% ------------------------------------------------------------
+\begin{frame}{Experiments: In-domain Results}
+\scriptsize
+\begin{adjustbox}{width=\textwidth}
+\begin{tabular}{llccccccc}
+\toprule
+\textbf{Backbone}
+& \textbf{Model}
+& \textbf{R-1}
+& \textbf{R-2}
+& \textbf{R-L}
+& \textbf{BERT}
+& \textbf{BLEU}
+& \textbf{chrF}
+& \textbf{METEOR} \\
+\midrule
+
+Qwen3-0.6B
+& Base
+& 47.95
+& 19.02
+& 26.27
+& 63.30
+& 5.78
+& 22.15
+& 14.64 \\
+
+Qwen3-0.6B
+& Annotated SFT
+& 70.15 \gain{22.20}
+& \second{38.16} \gain{19.14}
+& \second{39.94} \gain{13.67}
+& \second{77.63} \gain{14.33}
+& \second{17.07} \gain{11.29}
+& \second{40.62} \gain{18.47}
+& \second{41.55} \gain{26.91} \\
+
+Qwen3-0.6B
+& Natural SFT
+& 65.98 \gain{18.03}
+& 35.65 \gain{16.63}
+& 37.31 \gain{11.04}
+& 76.63 \gain{13.33}
+& 14.53 \gain{8.75}
+& 39.37 \gain{17.22}
+& 39.99 \gain{25.35} \\
+
+\midrule
+
+Qwen2.5-1.5B
+& Instruct
+& 62.58
+& 34.27
+& 35.33
+& 71.97
+& 13.67
+& 33.34
+& 29.65 \\
+
+Qwen2.5-1.5B
+& Annotated SFT
+& \good{71.11} \gain{8.53}
+& 37.72 \gain{3.45}
+& 39.78 \gain{4.45}
+& 77.00 \gain{5.03}
+& 16.60 \gain{2.93}
+& 39.24 \gain{5.90}
+& 39.21 \gain{9.56} \\
+
+Qwen2.5-1.5B
+& Natural SFT
+& \second{70.92} \gain{8.34}
+& \good{39.44} \gain{5.17}
+& \good{41.58} \gain{6.25}
+& \good{77.82} \gain{5.85}
+& \good{18.17} \gain{4.50}
+& \good{41.01} \gain{7.67}
+& \good{42.46} \gain{12.81} \\
+
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+
+\vspace{1mm}
+\begin{itemize}
+    \item Pipeline improves every metric over both baselines.
+    \item 0.6B pipeline is competitive with 1.5B despite 2.5$\times$ fewer parameters.
+\end{itemize}
+
+\smallnote{Bold = best. Underline = second-best. \textcolor{teal}{Green} = gain over the respective baseline.}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Experiments: External Benchmark VietNews}
+\scriptsize
+\begin{adjustbox}{width=\textwidth}
+\begin{tabular}{llccccccc c}
+\toprule
+\textbf{Backbone}
+& \textbf{Model}
+& \textbf{R-1}
+& \textbf{R-2}
+& \textbf{R-L}
+& \textbf{BERT}
+& \textbf{BLEU}
+& \textbf{chrF}
+& \textbf{METEOR}
+& \textbf{TER$\downarrow$} \\
+\midrule
+
+Qwen3-0.6B
+& Base
+& 17.30
+& 9.16
+& 13.33
+& --
+& 2.24
+& 14.38
+& 18.00
+& 943.16 \\
+
+Qwen3-0.6B
+& SFT annot.
+& \good{51.19} \gain{33.89}
+& \second{23.40} \gain{14.24}
+& \good{31.00} \gain{17.67}
+& \good{72.43}
+& \second{6.31} \gain{4.07}
+& \second{32.35} \gain{17.97}
+& \second{34.37} \gain{16.37}
+& \good{172.15} \\
+
+Qwen3-0.6B
+& SFT natural
+& 41.79 \gain{24.49}
+& 19.40 \gain{10.24}
+& 25.76 \gain{12.43}
+& 71.04
+& 4.59 \gain{2.35}
+& 27.82 \gain{13.44}
+& 29.68 \gain{11.68}
+& 212.28 \\
+
+Qwen3-0.6B
+& + GRPO
+& 46.88 \gain{29.58}
+& 20.50 \gain{11.34}
+& 27.79 \gain{14.46}
+& 70.97
+& 4.48 \gain{2.24}
+& 29.05 \gain{14.67}
+& 31.05 \gain{13.05}
+& 214.11 \\
+
+\midrule
+
+Qwen2.5-1.5B
+& Instruct
+& 44.37
+& \good{23.91}
+& 29.31
+& \second{72.41}
+& \good{6.99}
+& \good{34.04}
+& \good{38.21}
+& 239.66 \\
+
+Qwen2.5-1.5B
+& SFT annot.
+& \second{50.65} \gain{6.28}
+& 22.26 \loss{1.65}
+& \second{30.57} \gain{1.26}
+& 71.90 \loss{0.51}
+& 5.38 \loss{1.61}
+& 31.34 \loss{2.70}
+& 31.91 \loss{6.30}
+& \second{176.75} \\
+
+Qwen2.5-1.5B
+& SFT natural
+& 48.89 \gain{4.52}
+& 22.15 \loss{1.76}
+& 30.19 \gain{0.88}
+& 71.97 \loss{0.44}
+& 5.88 \loss{1.11}
+& 31.45 \loss{2.59}
+& 32.78 \loss{5.43}
+& 183.86 \\
+
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+
+\smallnote{0.6B SFT annot. leads R-1, R-L, BERT, TER. 1.5B SFT gains R-1 but drops R-2/BLEU/chrF/METEOR vs.\ Instruct---the Instruct model is already strong on news-domain text.}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Experiments: External Benchmark WikiLingua}
+\scriptsize
+\begin{adjustbox}{width=\textwidth}
+\begin{tabular}{llccccccc c}
+\toprule
+\textbf{Backbone}
+& \textbf{Model}
+& \textbf{R-1}
+& \textbf{R-2}
+& \textbf{R-L}
+& \textbf{BERT}
+& \textbf{BLEU}
+& \textbf{chrF}
+& \textbf{METEOR}
+& \textbf{TER$\downarrow$} \\
+\midrule
+
+Qwen3-0.6B
+& Base
+& 16.11
+& 7.78
+& 12.25
+& --
+& 1.24
+& 12.97
+& 15.25
+& 744.41 \\
+
+Qwen3-0.6B
+& SFT annot.
+& \second{51.29} \gain{35.18}
+& 20.78 \gain{13.00}
+& \second{29.58} \gain{17.33}
+& 70.67
+& \second{4.00} \gain{2.76}
+& \second{24.82} \gain{11.85}
+& \second{25.25} \gain{10.00}
+& 138.09 \\
+
+Qwen3-0.6B
+& SFT natural
+& 46.73 \gain{30.62}
+& 18.62 \gain{10.84}
+& 27.01 \gain{14.76}
+& 69.97
+& 3.31 \gain{2.07}
+& 23.53 \gain{10.56}
+& 24.28 \gain{9.03}
+& 150.80 \\
+
+Qwen3-0.6B
+& + GRPO
+& 42.95 \gain{26.84}
+& 17.97 \gain{10.19}
+& 25.37 \gain{13.12}
+& 69.48
+& 2.96 \gain{1.72}
+& 22.70 \gain{9.73}
+& 24.83 \gain{9.58}
+& 183.18 \\
+
+\midrule
+
+Qwen2.5-1.5B
+& Instruct
+& 47.31
+& \good{22.00}
+& 29.12
+& 71.03
+& \good{4.36}
+& \good{26.23}
+& \good{28.31}
+& 164.82 \\
+
+Qwen2.5-1.5B
+& SFT annot.
+& \good{53.64} \gain{6.33}
+& \second{21.05} \loss{0.95}
+& \good{30.79} \gain{1.67}
+& \good{71.14} \gain{0.11}
+& 3.63 \loss{0.73}
+& 23.56 \loss{2.67}
+& 24.70 \loss{3.61}
+& \good{123.32} \\
+
+Qwen2.5-1.5B
+& SFT natural
+& 50.70 \gain{3.39}
+& 19.85 \loss{2.15}
+& 29.56 \gain{0.44}
+& \second{70.79} \loss{0.24}
+& 3.85 \loss{0.51}
+& 23.49 \loss{2.74}
+& 23.87 \loss{4.44}
+& \second{133.23} \\
+
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+
+\smallnote{1.5B SFT annot. leads R-1, R-L, BERT, TER. Drops on R-2/BLEU/chrF/METEOR vs.\ Instruct because the pipeline outputs longer, structured summaries that lower n-gram precision against short references.}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Experiments: Alignment SFT vs GRPO}
+\begin{columns}[T]
+\begin{column}{0.44\textwidth}
+\small
+\centering
+\textbf{ROUGE on in-domain set}
+\vspace{1mm}
+
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{R-1} & \textbf{R-2} & \textbf{R-L} \\
+\midrule
+Base & 47.95 & 19.02 & 26.27 \\
+SFT & \good{70.15} & \good{38.16} & \good{39.94} \\
+SFT + GRPO & 69.42 & 37.14 & 37.92 \\
+\bottomrule
+\end{tabular}
+\end{column}
+\begin{column}{0.52\textwidth}
+\small
+\centering
+\textbf{G-Eval by Qwen3-27B}
+\vspace{1mm}
+
+\begin{tabular}{lcc}
+\toprule
+\textbf{Dimension} & \textbf{SFT} & \textbf{GRPO} \\
+\midrule
+Consistency & \good{2.938} & 2.880 \\
+Relevance & \good{3.479} & 3.320 \\
+Coherence & 3.375 & \good{3.460} \\
+Structure \& Style & 4.062 & \good{4.180} \\
+Overall & \good{3.464} & 3.460 \\
+\bottomrule
+\end{tabular}
+\end{column}
+\end{columns}
+
+\smallnote{GRPO lowers lexical overlap but improves the reward-aligned Structure \& Style dimension.}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Conclusion: Key Takeaways}
+\small
+\begin{tabularx}{\textwidth}{p{0.27\textwidth}X}
+\toprule
+\textbf{Decomposition helps} & Small models work better when style prediction, content planning, and generation are separated. \\
+\midrule
+\textbf{Plan conditioning helps} & The abstractor receives a clear content scaffold before writing. \\
+\midrule
+\textbf{SFT is strong} & SFT gives the best reference-overlap results on most tables. \\
+\midrule
+\textbf{GRPO changes behavior} & GRPO improves Structure \& Style in G-Eval but reduces ROUGE. \\
+\midrule
+\textbf{Future check} & A plan-input ablation is needed to isolate the gain from decomposition alone. \\
+\bottomrule
+\end{tabularx}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Conclusion: Limitations and Future Work}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\begin{block}{Limitations}
+\small
+\begin{itemize}
+  \item Some references are teacher generated.
+  \item Style labels are tied to source domains.
+  \item LLM judge is not human evaluation.
+\end{itemize}
+\end{block}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{block}{Future Work}
+\small
+\begin{itemize}
+  \item Add more ablation study.
+  \item Add human evaluation.
+  \item Extend to more styles and structure.
+  \item Improve reward design to keep ROUGE while improving control.
+\end{itemize}
+\end{block}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}
+\centering
+Style-Aware Controllable Abstractive Summarization for Vietnamese Text
+with a Decomposed Pipeline and Reinforcement Learning
+
+\vspace{1.2cm}
+{\bfseries Thank You For Listening}\\[10pt]
+\small\href{https://github.com/Huy1902/VDT_Textsum}{Source code}
+\end{frame}
+
+
+\end{document}
