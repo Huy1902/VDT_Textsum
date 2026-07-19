@@ -20,8 +20,10 @@ load_dotenv()
 # Configuration
 # ──────────────────────────────────────────────────────────────────────
 
-DATASET_ROOT = os.path.join(os.path.dirname(__file__), "dataset")
-OUTPUT_DIR   = os.path.join(os.path.dirname(__file__), "master_data")
+# Repo root is 3 levels up from src/data/.vietnamese/
+_REPO_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+DATASET_ROOT = os.path.join(_REPO_ROOT, "dataset", ".vietnamese")
+OUTPUT_DIR   = os.path.join(_REPO_ROOT, "dataset", ".vietnamese", "master_data")
 OUTPUT_FILE  = os.path.join(OUTPUT_DIR, "master_dataset.jsonl")
 
 BASE_URL   = os.getenv("API_BASE_URL", "https://mkp-api.fptcloud.jp")
@@ -96,7 +98,9 @@ def load_vims() -> list[dict]:
         content = parts[1].strip() if len(parts) > 1 else "\n".join(raw.splitlines()[6:]).strip()
         content = clean_text(content)
         if len(content) > 100:
-            records.append({"source_text": content, "style_key": "báo_chí", "domain": "vims"})
+            # ViMs has no human abstractive reference
+            records.append({"source_text": content, "style_key": "báo_chí", "domain": "vims",
+                            "human_reference": None})
     return records
 
 
@@ -109,12 +113,15 @@ def load_legal() -> list[dict]:
         for line in f:
             obj = json.loads(line.strip())
             content = clean_text(obj.get("content", ""))
+            human_ref = clean_text(obj.get("summary", "")) or None
             if len(content) > 100:
-                records.append({"source_text": content, "style_key": "hành_chính", "domain": "legal"})
+                records.append({"source_text": content, "style_key": "hành_chính", "domain": "legal",
+                                "human_reference": human_ref})
     return records
 
 
 def load_functional(target_style: str, style_key: str) -> list[dict]:
+    # functional_styles.jsonl contains raw text only — no human summaries
     fpath = os.path.join(DATASET_ROOT, "functional_styles.jsonl")
     records = []
     if not os.path.isfile(fpath):
@@ -126,7 +133,8 @@ def load_functional(target_style: str, style_key: str) -> list[dict]:
             if style == target_style:
                 content = clean_text(obj.get("text", ""))
                 if len(content) > 100:
-                    records.append({"source_text": content, "style_key": style_key, "domain": "functional"})
+                    records.append({"source_text": content, "style_key": style_key,
+                                    "domain": "functional", "human_reference": None})
     return records
 
 
@@ -152,9 +160,88 @@ def load_social() -> list[dict]:
                             parts.append(cell.text.strip())
             content = clean_text("\n".join(parts))
             if len(content) > 100:
-                records.append({"source_text": content, "style_key": "sinh_hoạt", "domain": "docx"})
+                # Raw social media docs — no human summary available
+                records.append({"source_text": content, "style_key": "sinh_hoạt",
+                                "domain": "docx", "human_reference": None})
         except Exception:
             pass
+    return records
+
+
+def load_vlsp() -> list[dict]:
+    """Load VLSP 2022 AbMuSu — multi-document news with human extractive labels.
+
+    Each record has a list-of-articles (``text``) and a list of summary
+    sentences (``summary``).  We concatenate the first article as source_text
+    and join the summary sentences as the human reference.
+    """
+    vlsp_dir = os.path.join(DATASET_ROOT, "vlsp")
+    records: list[dict] = []
+    if not os.path.isdir(vlsp_dir):
+        return records
+    for fname in ("train.label.jsonl", "val.label.jsonl", "test.label.jsonl"):
+        fpath = os.path.join(vlsp_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        with open(fpath, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                # text / summary are stored as Python-repr strings of lists
+                try:
+                    articles = json.loads(obj["text"])
+                except (json.JSONDecodeError, KeyError):
+                    continue
+                try:
+                    summary_sents = json.loads(obj["summary"])
+                except (json.JSONDecodeError, KeyError):
+                    summary_sents = []
+
+                # Flatten articles → source text (first article or all joined)
+                if not articles:
+                    continue
+                if isinstance(articles[0], list):
+                    # list[list[str]] → join all sentences of first article
+                    source = " ".join(articles[0])
+                else:
+                    source = " ".join(articles)
+                source = clean_text(source)
+                if len(source) < 100:
+                    continue
+
+                human_ref = clean_text(" ".join(summary_sents)) if summary_sents else None
+                records.append({
+                    "source_text":     source,
+                    "style_key":       "báo_chí",
+                    "domain":          "vlsp",
+                    "human_reference": human_ref,
+                })
+    return records
+
+
+def load_medical() -> list[dict]:
+    """Load medical_clean_150.jsonl — clinical docs with LLM-generated human summaries."""
+    fpath = os.path.join(DATASET_ROOT, "medical_clean_150.jsonl")
+    records: list[dict] = []
+    if not os.path.isfile(fpath):
+        return records
+    with open(fpath, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            content   = clean_text(obj.get("document", ""))
+            human_ref = clean_text(obj.get("summary", "")) or None
+            if len(content) > 100:
+                records.append({
+                    "source_text":     content,
+                    "style_key":       "khoa_học",   # closest functional style for clinical text
+                    "domain":          "medical",
+                    "human_reference": human_ref,
+                })
     return records
 
 
@@ -253,7 +340,12 @@ async def call_oracle(user_message: str) -> str:
 # ── 4. Per-Record Processing ──────────────────────────────────────────
 
 async def process_record(rec: dict, sem: asyncio.Semaphore) -> Optional[dict]:
-    """Full pipeline for a single record. Returns None on failure."""
+    """Full pipeline for a single record. Returns None on failure.
+
+    abstract_output priority:
+      1. Human reference (from the source dataset) — preferred, highest quality.
+      2. Oracle abstractive summary — fallback when no human reference exists.
+    """
     async with sem:
         try:
             user_msg = build_user_message(rec["source_text"])
@@ -270,40 +362,38 @@ async def process_record(rec: dict, sem: asyncio.Semaphore) -> Optional[dict]:
             abst_summary  = parsed["abstractive_summary"].strip()
 
             # ── Oracle style vs loader label ────────────────────────────────
-            # The Oracle's detected style is informational ONLY.
-            # The loader label (style_key) is the authoritative ground truth
-            # for classifier training — we never override it.
-            # We store the Oracle's opinion as oracle_style for analysis.
-            oracle_key   = ORACLE_TO_KEY.get(origin_style)
+            oracle_key     = ORACLE_TO_KEY.get(origin_style)
             style_mismatch = oracle_key is not None and oracle_key != style_key
 
-            # ── Downstream-ready fields ────────────────────────────────
-            # Extract model: source_text → key_sentences
-            extract_input  = rec["source_text"]
-            extract_output = key_sentences
-
-            # Abstractor model input: style + structure + plan + source_text
-            # Use ground-truth style display name and structure for training consistency
+            # ── Ground-truth display fields ────────────────────────────
             gt_style_display = STYLE_DISPLAY.get(style_key, origin_style)
             gt_structure     = STYLE_STRUCTURE.get(style_key, target_struct)
 
+            # ── Extract-stage training pair ────────────────────────────
+            extract_input  = rec["source_text"]
+            extract_output = key_sentences
+
+            # ── Abstract-stage training pair ───────────────────────────
             abstract_input = (
                 f"[Văn phong: {gt_style_display}]\n"
                 f"[Cấu trúc: {gt_structure}]\n\n"
                 f"{key_sentences}\n\n"
                 f"Văn bản gốc:\n{rec['source_text']}"
             )
-            abstract_output = abst_summary
+
+            # Prefer human reference when available; fall back to Oracle output.
+            human_ref = rec.get("human_reference") or ""
+            abstract_output = human_ref if human_ref else abst_summary
+            has_human_ref   = bool(human_ref)
 
             return {
                 # ── Core fields ────────────────────────────────────────
                 "source_text":         rec["source_text"],
-                # Ground-truth from loader — authoritative for classifier training
                 "origin_style":        gt_style_display,
                 "style_key":           style_key,
                 "domain":              rec["domain"],
                 "target_structure":    gt_structure,
-                # Oracle's raw detection — informational only, may differ
+                # Oracle detection — informational only
                 "oracle_style":        origin_style,
                 "oracle_structure":    target_struct,
                 "style_mismatch":      style_mismatch,
@@ -317,8 +407,10 @@ async def process_record(rec: dict, sem: asyncio.Semaphore) -> Optional[dict]:
                 "extract_output":      extract_output,
 
                 # ── Abstractive-finetune split ─────────────────────────
+                # abstract_output = human ref if available, else Oracle summary
                 "abstract_input":      abstract_input,
                 "abstract_output":     abstract_output,
+                "has_human_ref":       has_human_ref,
             }
 
         except Exception as e:
@@ -459,8 +551,10 @@ async def main():
     all_records: list[dict] = []
     loaders = [
         ("báo_chí    (ViMs)",          load_vims),
+        ("báo_chí    (VLSP 2022)",      load_vlsp),
         ("hành_chính (Legal)",          load_legal),
         ("khoa_học   (Functional)",     lambda: load_functional("khoa học",   "khoa_học")),
+        ("khoa_học   (Medical)",        load_medical),
         ("chính_luận (Functional)",     lambda: load_functional("chính luận", "chính_luận")),
         ("sinh_hoạt  (Social/Docx)",    load_social),
     ]

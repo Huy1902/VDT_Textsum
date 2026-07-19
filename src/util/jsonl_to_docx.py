@@ -1,12 +1,13 @@
 import json
 import argparse
+import json
 try:
     from docx import Document
 except ImportError:
     print("Please install python-docx: pip install python-docx")
     exit(1)
 
-def jsonl_to_docx(input_file, output_file):
+def jsonl_to_docx(input_file, output_file, sample):
     document = Document()
     document.add_heading('JSONL Samples', 0)
 
@@ -43,23 +44,30 @@ def jsonl_to_docx(input_file, output_file):
                 p_meta.add_run(f'{similarity}')
             
             # Content
-            source_text = data.get('source_text', '')
-            key_sentences = data.get('key_sentences', '')
-            abstractive_summary = data.get('abstractive_summary', '')
+            # print(json.dumps(data, indent=4))
+            for key, value in data.items():
+                document.add_heading(key, level=2)
+                document.add_paragraph(value)
+            # source_text = data.get('source_text', '')
+            # key_sentences = data.get('key_sentences', '')
+            # abstractive_summary = data.get('abstractive_output', '')
             
-            if source_text:
-                document.add_heading('Source Text', level=2)
-                document.add_paragraph(source_text)
+            # if source_text:
+            #     document.add_heading('Source Text', level=2)
+            #     document.add_paragraph(source_text)
                 
-            if key_sentences:
-                document.add_heading('Key Sentences (Extraction)', level=2)
-                document.add_paragraph(key_sentences)
+            # if key_sentences:
+            #     document.add_heading('Key Sentences (Extraction)', level=2)
+            #     document.add_paragraph(key_sentences)
                 
-            if abstractive_summary:
-                document.add_heading('Abstractive Summary', level=2)
-                document.add_paragraph(abstractive_summary)
+            # if abstractive_summary:
+            #     document.add_heading('Abstractive Summary', level=2)
+            #     document.add_paragraph(abstractive_summary)
                 
             document.add_page_break()
+
+            if(i >= sample): 
+                break
 
     document.save(output_file)
     print(f"Successfully converted {input_file} to {output_file}")
@@ -68,6 +76,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Convert JSONL to DOCX for easier reading.")
     parser.add_argument("input_file", help="Path to the input JSONL file")
     parser.add_argument("output_file", help="Path to the output DOCX file")
+    parser.add_argument("--max-sample", type=int, help="Max sample convert to DOCX")
     
     args = parser.parse_args()
-    jsonl_to_docx(args.input_file, args.output_file)
+    jsonl_to_docx(args.input_file, args.output_file, args.max_sample)

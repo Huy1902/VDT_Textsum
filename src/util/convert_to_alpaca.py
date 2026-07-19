@@ -5,7 +5,6 @@ import argparse
 from pathlib import Path
 
 # ─────────────────────────────────────────────────────────────────────────────
-BASE_DIR = Path(__file__).parent
 MASTER   = BASE_DIR / "master_data"
 
 DATASETS = {
