@@ -1,657 +1,350 @@
+#!/usr/bin/env python3
+"""Generate structure-and-plan SFT annotations for Vietnamese source records.
 
+The source file is data/vietnamese/master_data.jsonl and remains unchanged.
+This script calls an OpenAI-compatible endpoint and writes resumable completed
+records to data/vietnamese/master_dataset.jsonl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
 import os
 import re
-import json
-import glob
-import random
-import asyncio
-from typing import Optional
+from pathlib import Path
 
-from dotenv import load_dotenv
-from tqdm import tqdm
-from tenacity import retry, stop_after_attempt, wait_exponential
 from openai import AsyncOpenAI
-from sentence_transformers import SentenceTransformer
-from sklearn.metrics.pairwise import cosine_similarity as sk_cosine
 
-load_dotenv()
 
-# ──────────────────────────────────────────────────────────────────────
-# Configuration
-# ──────────────────────────────────────────────────────────────────────
+DEFAULT_BASE_URL = os.getenv(
+    "API_BASE_URL",
+    "https://text-sum-qwen14b-runai-text-sum.runai-inference.cyberspace.vn/v1",
+)
+DEFAULT_MODEL = os.getenv("MODEL_NAME", "Qwen3-14B-Instruct")
+REQUEST_TIMEOUT = 180.0
 
-# Repo root is 3 levels up from src/data/.vietnamese/
-_REPO_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-DATASET_ROOT = os.path.join(_REPO_ROOT, "dataset", ".vietnamese")
-OUTPUT_DIR   = os.path.join(_REPO_ROOT, "dataset", ".vietnamese", "master_data")
-OUTPUT_FILE  = os.path.join(OUTPUT_DIR, "master_dataset.jsonl")
-
-BASE_URL   = os.getenv("API_BASE_URL", "https://mkp-api.fptcloud.jp")
-API_KEY    = os.getenv("FPT_KEY")
-MODEL_NAME = os.getenv("MODEL_NAME", "Qwen3-32B")
-
-print(f"Using API Key: {API_KEY[:8]}..." if API_KEY else "WARNING: No API key found!")
-
-MAX_CONTEXT_TOKENS   = 1024
-SIMILARITY_THRESHOLD = 0.60
-TEST_PER_STYLE       = 20
-
-# Internal style keys
-STYLES = [
-    "báo_chí",
-    "chính_luận",
-    "khoa_học",
-    "hành_chính",
-    "sinh_hoạt",
-]
-
-# internal key → display name
-STYLE_DISPLAY = {
-    "báo_chí":    "Báo chí",
-    "chính_luận": "Chính luận",
-    "khoa_học":   "Khoa học",
-    "hành_chính": "Hành chính",
-    "sinh_hoạt":  "Sinh hoạt",
+STYLE_CONFIG = {
+    "news": {
+        "style_id": 0,
+        "style_key": "báo_chí",
+        "display": "Báo chí",
+        "structure": "Tiêu điểm | Bối cảnh | Chi tiết",
+        "labels": ("Tiêu điểm", "Bối cảnh", "Chi tiết"),
+    },
+    "scientific": {
+        "style_id": 1,
+        "style_key": "khoa_học",
+        "display": "Khoa học",
+        "structure": "Vấn đề | Phân tích | Kết luận",
+        "labels": ("Vấn đề", "Phân tích", "Kết luận"),
+    },
+    "political": {
+        "style_id": 2,
+        "style_key": "chính_luận",
+        "display": "Chính luận",
+        "structure": "Luận điểm | Luận cứ | Luận kết",
+        "labels": ("Luận điểm", "Luận cứ", "Luận kết"),
+    },
+    "administrative": {
+        "style_id": 3,
+        "style_key": "hành_chính",
+        "display": "Hành chính",
+        "structure": "Căn cứ | Quyết nghị | Thi hành",
+        "labels": ("Căn cứ", "Quyết nghị", "Thi hành"),
+    },
 }
-
-# Oracle display name → internal key  (reverse of STYLE_DISPLAY)
-ORACLE_TO_KEY = {v: k for k, v in STYLE_DISPLAY.items()}
-
-# Style → target structure sequence (pipe-separated for JSON field)
-STYLE_STRUCTURE = {
-    "báo_chí":    "Tiêu điểm | Bối cảnh | Chi tiết",
-    "chính_luận": "Luận điểm | Luận cứ | Luận kết",
-    "khoa_học":   "Vấn đề | Phân tích | Kết luận",
-    "hành_chính": "Căn cứ | Quyết nghị | Thi hành",
-    "sinh_hoạt":  "Tình huống | Diễn biến | Hệ quả",
-}
-
-client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
-
-# ── 1. Dataset Loaders ────────────────────────────────────────────────
-
-def clean_text(text: str) -> str:
-    if not text:
-        return ""
-    text = re.sub(r"\r\n", "\n", text)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-def truncate_to_tokens(text: str, max_tokens: int = MAX_CONTEXT_TOKENS) -> str:
-    tokens = text.split()
-    if len(tokens) <= max_tokens:
-        return text
-    return " ".join(tokens[:max_tokens])
-
-
-def load_vims() -> list[dict]:
-    vims_dir = os.path.join(DATASET_ROOT, "ViMs-Dataset-master", "ViMs", "ViMs", "original")
-    records = []
-    if not os.path.isdir(vims_dir):
-        return records
-    for fp in sorted(glob.glob(os.path.join(vims_dir, "Cluster_*", "original", "*.txt"))):
-        with open(fp, encoding="utf-8", errors="replace") as f:
-            raw = f.read()
-        parts = re.split(r"Content:\r?\n", raw, maxsplit=1)
-        content = parts[1].strip() if len(parts) > 1 else "\n".join(raw.splitlines()[6:]).strip()
-        content = clean_text(content)
-        if len(content) > 100:
-            # ViMs has no human abstractive reference
-            records.append({"source_text": content, "style_key": "báo_chí", "domain": "vims",
-                            "human_reference": None})
-    return records
-
-
-def load_legal() -> list[dict]:
-    fpath = os.path.join(DATASET_ROOT, "legal_100_summarization.jsonl")
-    records = []
-    if not os.path.isfile(fpath):
-        return records
-    with open(fpath, "r", encoding="utf-8") as f:
-        for line in f:
-            obj = json.loads(line.strip())
-            content = clean_text(obj.get("content", ""))
-            human_ref = clean_text(obj.get("summary", "")) or None
-            if len(content) > 100:
-                records.append({"source_text": content, "style_key": "hành_chính", "domain": "legal",
-                                "human_reference": human_ref})
-    return records
-
-
-def load_functional(target_style: str, style_key: str) -> list[dict]:
-    # functional_styles.jsonl contains raw text only — no human summaries
-    fpath = os.path.join(DATASET_ROOT, "functional_styles.jsonl")
-    records = []
-    if not os.path.isfile(fpath):
-        return records
-    with open(fpath, "r", encoding="utf-8") as f:
-        for line in f:
-            obj = json.loads(line.strip())
-            style = obj.get("style", obj.get("label", "")).strip()
-            if style == target_style:
-                content = clean_text(obj.get("text", ""))
-                if len(content) > 100:
-                    records.append({"source_text": content, "style_key": style_key,
-                                    "domain": "functional", "human_reference": None})
-    return records
-
-
-def load_social() -> list[dict]:
-    """Load social media texts → mapped to 'sinh_hoạt' for this pipeline."""
-    dir_path = os.path.join(DATASET_ROOT, "raw_data", "DỮ LIỆU MẠNG XÃ HỘI")
-    records = []
-    if not os.path.isdir(dir_path):
-        return records
-    try:
-        from docx import Document
-    except ImportError:
-        print("  WARNING: python-docx not installed. Skipping social media data.")
-        return records
-    for fp in glob.glob(os.path.join(dir_path, "*.docx")):
-        try:
-            doc = Document(fp)
-            parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-            for tbl in doc.tables:
-                for row in tbl.rows:
-                    for cell in row.cells:
-                        if cell.text.strip():
-                            parts.append(cell.text.strip())
-            content = clean_text("\n".join(parts))
-            if len(content) > 100:
-                # Raw social media docs — no human summary available
-                records.append({"source_text": content, "style_key": "sinh_hoạt",
-                                "domain": "docx", "human_reference": None})
-        except Exception:
-            pass
-    return records
-
-
-def load_vlsp() -> list[dict]:
-    """Load VLSP 2022 AbMuSu — multi-document news with human extractive labels.
-
-    Each record has a list-of-articles (``text``) and a list of summary
-    sentences (``summary``).  We concatenate the first article as source_text
-    and join the summary sentences as the human reference.
-    """
-    vlsp_dir = os.path.join(DATASET_ROOT, "vlsp")
-    records: list[dict] = []
-    if not os.path.isdir(vlsp_dir):
-        return records
-    for fname in ("train.label.jsonl", "val.label.jsonl", "test.label.jsonl"):
-        fpath = os.path.join(vlsp_dir, fname)
-        if not os.path.isfile(fpath):
-            continue
-        with open(fpath, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                # text / summary are stored as Python-repr strings of lists
-                try:
-                    articles = json.loads(obj["text"])
-                except (json.JSONDecodeError, KeyError):
-                    continue
-                try:
-                    summary_sents = json.loads(obj["summary"])
-                except (json.JSONDecodeError, KeyError):
-                    summary_sents = []
-
-                # Flatten articles → source text (first article or all joined)
-                if not articles:
-                    continue
-                if isinstance(articles[0], list):
-                    # list[list[str]] → join all sentences of first article
-                    source = " ".join(articles[0])
-                else:
-                    source = " ".join(articles)
-                source = clean_text(source)
-                if len(source) < 100:
-                    continue
-
-                human_ref = clean_text(" ".join(summary_sents)) if summary_sents else None
-                records.append({
-                    "source_text":     source,
-                    "style_key":       "báo_chí",
-                    "domain":          "vlsp",
-                    "human_reference": human_ref,
-                })
-    return records
-
-
-def load_medical() -> list[dict]:
-    """Load medical_clean_150.jsonl — clinical docs with LLM-generated human summaries."""
-    fpath = os.path.join(DATASET_ROOT, "medical_clean_150.jsonl")
-    records: list[dict] = []
-    if not os.path.isfile(fpath):
-        return records
-    with open(fpath, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            content   = clean_text(obj.get("document", ""))
-            human_ref = clean_text(obj.get("summary", "")) or None
-            if len(content) > 100:
-                records.append({
-                    "source_text":     content,
-                    "style_key":       "khoa_học",   # closest functional style for clinical text
-                    "domain":          "medical",
-                    "human_reference": human_ref,
-                })
-    return records
-
-
-# ── 2. Prompt Construction ────────────────────────────────────────────
 
 SYSTEM_MESSAGE = (
-    "Bạn là một chuyên gia ngôn ngữ học tiếng Việt. "
-    "Nhiệm vụ của bạn là chuyển đổi văn bản gốc thành cặp dữ liệu huấn luyện SFT kiểm soát cấu trúc."
+    "Bạn là chuyên gia tạo dữ liệu huấn luyện tóm tắt tiếng Việt. "
+    "Bạn phải giữ nguyên sự thật trong nguồn và tuân thủ đúng cấu trúc được giao."
 )
 
-USER_TEMPLATE = """\
-Hãy xử lý văn bản gốc theo các bước sau:
-1. Xác định văn phong của văn bản (chọn 1 trong 5: Báo chí, Chính luận, Khoa học, Hành chính, Sinh hoạt).
-2. Trích xuất văn bản thành 2-3 câu then chốt (Key Sentences) phản ánh chính xác nội dung cốt lõi nhất để đưa vào thẻ <plan>.
-3. Viết một bản tóm tắt trừu tượng (Abstractive Summary) đặt trong thẻ <summary>. Bản tóm tắt bắt buộc phải phân tách rõ ràng bằng các nhãn cấu trúc tương ứng với văn phong đó.
 
-Quy ước cấu trúc bắt buộc:
-- Báo chí: [Tiêu điểm] -> [Bối cảnh] -> [Chi tiết]
-- Chính luận: [Luận điểm] -> [Luận cứ] -> [Luận kết]
-- Khoa học: [Vấn đề] -> [Phân tích] -> [Kết luận]
-- Hành chính: [Căn cứ] -> [Quyết nghị] -> [Thi hành]
-- Sinh hoạt: [Tình huống] -> [Diễn biến] -> [Hệ quả]
-
-Hãy xuất kết quả ĐÚNG định dạng JSON sau (không kèm markdown, không giải thích ngoài lề):
-{{
-  "origin_style": "Tên văn phong",
-  "target_structure": "Nhãn 1 | Nhãn 2 | Nhãn 3",
-  "key_sentences": "<plan>\\n1. [Câu 1]\\n2. [Câu 2]\\n</plan>",
-  "abstractive_summary": "<summary>\\n[Nhãn 1]: [Nội dung]\\n[Nhãn 2]: [Nội dung]\\n[Nhãn 3]: [Nội dung]\\n</summary>"
-}}
-
-Văn bản gốc:
-{raw_text}"""
+def read_jsonl(path: Path) -> list[dict]:
+    records = []
+    with path.open(encoding="utf-8") as file:
+        for line_number, line in enumerate(file, 1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON at {path}:{line_number}: {error}") from error
+    return records
 
 
-def build_user_message(raw_text: str) -> str:
-    return USER_TEMPLATE.format(raw_text=raw_text)
+def append_jsonl(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as file:
+        for record in records:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-# ── 3. API Call + JSON Parsing ────────────────────────────────────────
-
-def strip_thinking(text: str) -> str:
-    """Remove Qwen3 <think>...</think> chain-of-thought blocks."""
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+def normalize_base_url(url: str) -> str:
+    url = url.rstrip("/")
+    return url if url.endswith("/v1") else f"{url}/v1"
 
 
-def strip_markdown_fence(text: str) -> str:
-    """Strip ```json ... ``` fences that the model sometimes adds."""
-    text = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text)
+def strip_model_wrappers(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"^\x60\x60\x60(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*\x60\x60\x60$", "", text)
     return text.strip()
 
 
-def parse_oracle_response(raw: str) -> Optional[dict]:
-    """Parse the JSON emitted by the Oracle."""
-    clean = strip_markdown_fence(raw)
+def parse_json_response(text: str) -> dict:
+    text = strip_model_wrappers(text)
     try:
-        obj = json.loads(clean)
+        value = json.loads(text)
     except json.JSONDecodeError:
-        # Attempt lenient extraction if model added surrounding text
-        match = re.search(r"\{.*\}", clean, re.DOTALL)
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
         if not match:
-            return None
-        try:
-            obj = json.loads(match.group())
-        except json.JSONDecodeError:
-            return None
-
-    required = ["origin_style", "target_structure", "key_sentences", "abstractive_summary"]
-    if not all(k in obj and obj[k] for k in required):
-        return None
-
-    # Validate structural tags exist
-    if "<plan>" not in obj["key_sentences"] or "<summary>" not in obj["abstractive_summary"]:
-        return None
-
-    return obj
+            raise ValueError("Model did not return a JSON object")
+        value = json.loads(match.group())
+    if not isinstance(value, dict):
+        raise ValueError("Model response must be one JSON object")
+    return value
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=30))
-async def call_oracle(user_message: str) -> str:
-    """Single Qwen3-32B call. Returns raw model text."""
-    response = await client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[
-            {"role": "system", "content": SYSTEM_MESSAGE},
-            {"role": "user",   "content": user_message},
-        ],
-        temperature=0.3,
-        max_tokens=1536,
+def validate_source(records: list[dict]) -> None:
+    seen = set()
+    for index, record in enumerate(records):
+        required = {"text", "style", "style_id", "source"}
+        missing = required - record.keys()
+        if missing:
+            raise ValueError(f"Source row {index} is missing {sorted(missing)}")
+        style = record["style"]
+        config = STYLE_CONFIG.get(style)
+        if config is None or record["style_id"] != config["style_id"]:
+            raise ValueError(f"Source row {index} has an invalid style/style_id pair")
+        text = record["text"]
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"Source row {index} has empty text")
+        key = " ".join(text.casefold().split())
+        if key in seen:
+            raise ValueError(f"Source row {index} duplicates an earlier text")
+        seen.add(key)
+
+
+def generation_prompt(record: dict) -> str:
+    config = STYLE_CONFIG[record["style"]]
+    labels = config["labels"]
+    return f"""Tạo kế hoạch trích xuất và bản tóm tắt cho văn bản nguồn.
+
+Nhãn đã được xác định, không phân loại lại:
+- Văn phong: {config['display']}
+- Cấu trúc: {config['structure']}
+
+Yêu cầu:
+1. Chọn 2-3 câu then chốt nguyên văn hoặc sát nghĩa, đặt trong <plan>.
+2. Viết tóm tắt trung thành, cô đọng, không thêm thông tin ngoài nguồn.
+3. Tóm tắt phải dùng đủ ba nhãn theo đúng thứ tự:
+   [{labels[0]}], [{labels[1]}], [{labels[2]}].
+4. Chỉ trả về một đối tượng JSON, không Markdown hoặc giải thích.
+
+Định dạng:
+{{
+  "key_sentences": "<plan>\\n1. ...\\n2. ...\\n</plan>",
+  "abstractive_summary": "<summary>\\n[{labels[0]}]: ...\\n[{labels[1]}]: ...\\n[{labels[2]}]: ...\\n</summary>"
+}}
+
+Văn bản nguồn:
+{record['text']}"""
+
+
+def validate_generation(value: dict, style: str) -> tuple[str, str]:
+    plan = value.get("key_sentences")
+    summary = value.get("abstractive_summary")
+    plan_match = (
+        re.search(r"<plan>\s*(.*?)\s*</plan>", plan, flags=re.DOTALL)
+        if isinstance(plan, str)
+        else None
     )
-    raw = response.choices[0].message.content or ""
-    return strip_thinking(raw)
+    if not plan_match or not plan_match.group(1).strip():
+        raise ValueError("key_sentences must contain a non-empty <plan> block")
+    summary_match = (
+        re.search(r"<summary>\s*(.*?)\s*</summary>", summary, flags=re.DOTALL)
+        if isinstance(summary, str)
+        else None
+    )
+    if not summary_match or not summary_match.group(1).strip():
+        raise ValueError("abstractive_summary must contain a <summary> block")
+
+    positions = []
+    for label in STYLE_CONFIG[style]["labels"]:
+        match = re.search(rf"\[{re.escape(label)}\]\s*:", summary)
+        if not match:
+            raise ValueError(f"Summary is missing [{label}]")
+        positions.append(match.start())
+    if positions != sorted(positions):
+        raise ValueError("Summary structure labels are out of order")
+    return plan.strip(), summary.strip()
 
 
-# ── 4. Per-Record Processing ──────────────────────────────────────────
-
-async def process_record(rec: dict, sem: asyncio.Semaphore) -> Optional[dict]:
-    """Full pipeline for a single record. Returns None on failure.
-
-    abstract_output priority:
-      1. Human reference (from the source dataset) — preferred, highest quality.
-      2. Oracle abstractive summary — fallback when no human reference exists.
-    """
-    async with sem:
+async def call_model(
+    client: AsyncOpenAI,
+    model: str,
+    prompt: str,
+    *,
+    max_tokens: int,
+    retries: int,
+) -> dict:
+    last_error = None
+    for attempt in range(retries):
         try:
-            user_msg = build_user_message(rec["source_text"])
-            raw_output = await call_oracle(user_msg)
-            parsed = parse_oracle_response(raw_output)
-
-            if parsed is None:
-                return None
-
-            style_key     = rec["style_key"]   # ground truth from source dataset — never override
-            origin_style  = parsed["origin_style"]
-            target_struct = parsed["target_structure"]
-            key_sentences = parsed["key_sentences"].strip()
-            abst_summary  = parsed["abstractive_summary"].strip()
-
-            # ── Oracle style vs loader label ────────────────────────────────
-            oracle_key     = ORACLE_TO_KEY.get(origin_style)
-            style_mismatch = oracle_key is not None and oracle_key != style_key
-
-            # ── Ground-truth display fields ────────────────────────────
-            gt_style_display = STYLE_DISPLAY.get(style_key, origin_style)
-            gt_structure     = STYLE_STRUCTURE.get(style_key, target_struct)
-
-            # ── Extract-stage training pair ────────────────────────────
-            extract_input  = rec["source_text"]
-            extract_output = key_sentences
-
-            # ── Abstract-stage training pair ───────────────────────────
-            abstract_input = (
-                f"[Văn phong: {gt_style_display}]\n"
-                f"[Cấu trúc: {gt_structure}]\n\n"
-                f"{key_sentences}\n\n"
-                f"Văn bản gốc:\n{rec['source_text']}"
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_MESSAGE},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.0,
+                top_p=0.9,
+                max_tokens=max_tokens,
             )
-
-            # Prefer human reference when available; fall back to Oracle output.
-            human_ref = rec.get("human_reference") or ""
-            abstract_output = human_ref if human_ref else abst_summary
-            has_human_ref   = bool(human_ref)
-
-            return {
-                # ── Core fields ────────────────────────────────────────
-                "source_text":         rec["source_text"],
-                "origin_style":        gt_style_display,
-                "style_key":           style_key,
-                "domain":              rec["domain"],
-                "target_structure":    gt_structure,
-                # Oracle detection — informational only
-                "oracle_style":        origin_style,
-                "oracle_structure":    target_struct,
-                "style_mismatch":      style_mismatch,
-                "key_sentences":       key_sentences,
-                "abstractive_summary": abst_summary,
-                # similarity will be filled after batch encoding
-                "similarity":          0.0,
-
-                # ── Extract-finetune split ─────────────────────────────
-                "extract_input":       extract_input,
-                "extract_output":      extract_output,
-
-                # ── Abstractive-finetune split ─────────────────────────
-                # abstract_output = human ref if available, else Oracle summary
-                "abstract_input":      abstract_input,
-                "abstract_output":     abstract_output,
-                "has_human_ref":       has_human_ref,
-            }
-
-        except Exception as e:
-            print(f"  [ERROR] style={rec['style_key']} domain={rec['domain']}: {e}")
-            return None
+            return parse_json_response(response.choices[0].message.content or "")
+        except Exception as error:
+            last_error = error
+            if attempt + 1 < retries:
+                await asyncio.sleep(2 ** attempt)
+    raise RuntimeError(f"{model} failed after {retries} attempts: {last_error}")
 
 
-# ── 5. Async Generation Loop ──────────────────────────────────────────
-
-async def generate_master(
-    records: list[dict],
-    sim_model: SentenceTransformer,
-    concurrency: int = 30,
-    max_per_style: Optional[int] = None,
-) -> list[dict]:
-    """Core generation loop with similarity filter."""
-    sem = asyncio.Semaphore(concurrency)
-    random.shuffle(records)
-
-    # Optional per-style cap
-    if max_per_style is not None:
-        count_by_style: dict[str, int] = {s: 0 for s in STYLES}
-        filtered: list[dict] = []
-        for r in records:
-            key = r["style_key"]
-            if count_by_style.get(key, 0) < max_per_style:
-                filtered.append(r)
-                count_by_style[key] = count_by_style.get(key, 0) + 1
-        records = filtered
-
-    pbar   = tqdm(total=len(records), desc="Oracle → master records")
-    results: list[dict] = []
-    BATCH  = 60
-
-    for i in range(0, len(records), BATCH):
-        batch    = records[i : i + BATCH]
-        outcomes = await asyncio.gather(*[process_record(r, sem) for r in batch])
-        valid    = [o for o in outcomes if o is not None]
-
-        if valid:
-            # Faithfulness: source_text vs abstractive_summary
-            src_texts = [v["source_text"]         for v in valid]
-            sum_texts = [v["abstractive_summary"]  for v in valid]
-            embeds = sim_model.encode(
-                src_texts + sum_texts, convert_to_numpy=True, batch_size=64
-            )
-            n = len(valid)
-            src_e, sum_e = embeds[:n], embeds[n:]
-
-            for j, outcome in enumerate(valid):
-                sim = float(sk_cosine([src_e[j]], [sum_e[j]])[0][0])
-                if sim >= SIMILARITY_THRESHOLD:
-                    outcome["similarity"] = sim
-                    results.append(outcome)
-
-        pbar.update(len(batch))
-
-    pbar.close()
-    return results
-
-
-# ── 6. Schema Validation ──────────────────────────────────────────────
-
-REQUIRED_FIELDS = [
-    "source_text", "origin_style", "style_key", "domain",
-    "target_structure", "key_sentences", "abstractive_summary", "similarity",
-    "extract_input", "extract_output", "abstract_input", "abstract_output",
-]
-
-
-def validate_master(path: str, n_check: int = 3) -> bool:
-    """Quick structural check on saved master JSONL."""
-    if not os.path.isfile(path):
-        print(f"  ✗ NOT FOUND: {path}")
-        return False
-    ok = True
-    with open(path, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
-            if i >= n_check:
-                break
+async def process_record(
+    record: dict,
+    client: AsyncOpenAI,
+    args: argparse.Namespace,
+    semaphore: asyncio.Semaphore,
+) -> dict:
+    async with semaphore:
+        last_error = None
+        for attempt in range(args.retries):
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                print(f"  ✗ Row {i}: invalid JSON")
-                ok = False
-                continue
-            for field in REQUIRED_FIELDS:
-                if field not in rec:
-                    print(f"  ✗ Row {i}: missing field '{field}'")
-                    ok = False
-            # tag checks
-            if "<plan>" not in rec.get("key_sentences", ""):
-                print(f"  ✗ Row {i}: key_sentences missing <plan> tag")
-                ok = False
-            if "<summary>" not in rec.get("abstractive_summary", ""):
-                print(f"  ✗ Row {i}: abstractive_summary missing <summary> tag")
-                ok = False
-    if ok:
-        print(f"  ✓ {os.path.basename(path)}: schema valid")
-    return ok
+                value = await call_model(
+                    client,
+                    args.model,
+                    generation_prompt(record),
+                    max_tokens=args.max_tokens,
+                    retries=1,
+                )
+                plan, summary = validate_generation(value, record["style"])
+                break
+            except Exception as error:
+                last_error = error
+                if attempt + 1 < args.retries:
+                    await asyncio.sleep(2 ** attempt)
+        else:
+            raise RuntimeError(f"Invalid generation: {last_error}")
+
+        config = STYLE_CONFIG[record["style"]]
+        return {
+            "source_text": record["text"],
+            "style_id": config["style_id"],
+            "origin_style": config["display"],
+            "style_key": config["style_key"],
+            "domain": record["source"],
+            "group": record.get("group"),
+            "target_structure": config["structure"],
+            "key_sentences": plan,
+            "abstractive_summary": summary,
+            "reference": record.get("reference"),
+            "reference_source": record.get("reference_source"),
+            "target_len": record.get("target_len"),
+            "generation_model": args.model,
+        }
 
 
-# ── 7. Main ───────────────────────────────────────────────────────────
+def validate_completed_prefix(source: list[dict], completed: list[dict]) -> None:
+    if len(completed) > len(source):
+        raise ValueError("Output contains more records than the source")
+    for index, output in enumerate(completed):
+        if output.get("source_text") != source[index].get("text"):
+            raise ValueError(
+                f"Existing output diverges from source at row {index}; "
+                "use --overwrite to regenerate it"
+            )
 
-async def main():
-    import argparse
-    parser = argparse.ArgumentParser(
-        description="Generate master_dataset.jsonl via Qwen3-32B Oracle Teacher"
-    )
-    parser.add_argument(
-        "--dry-run", action="store_true",
-        help="Process only 1 sample for local testing"
-    )
-    parser.add_argument(
-        "--concurrency", type=int, default=30,
-        help="Concurrent API calls (default: 30)"
-    )
-    parser.add_argument(
-        "--max-per-style", type=int, default=None,
-        help="Hard cap per style (default: None = process all)"
-    )
-    args = parser.parse_args()
 
-    max_per_style = 1 if args.dry_run else args.max_per_style
-    concurrency   = 1 if args.dry_run else args.concurrency
+async def run(args: argparse.Namespace) -> None:
+    source = read_jsonl(args.input)
+    validate_source(source)
+    if args.limit is not None:
+        source = source[: args.limit]
 
-    if args.dry_run:
-        print("=" * 60)
-        print("*** DRY RUN — 1 sample only (local test) ***")
-        print("=" * 60)
-
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-    # ── Step 1: Load ─────────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 1: Loading source records")
-    print("=" * 60)
-    all_records: list[dict] = []
-    loaders = [
-        ("báo_chí    (ViMs)",          load_vims),
-        ("báo_chí    (VLSP 2022)",      load_vlsp),
-        ("hành_chính (Legal)",          load_legal),
-        ("khoa_học   (Functional)",     lambda: load_functional("khoa học",   "khoa_học")),
-        ("khoa_học   (Medical)",        load_medical),
-        ("chính_luận (Functional)",     lambda: load_functional("chính luận", "chính_luận")),
-        ("sinh_hoạt  (Social/Docx)",    load_social),
-    ]
-    for label, loader in loaders:
-        recs = loader()
-        print(f"  {label:<32s}: {len(recs):>6d} records")
-        all_records.extend(recs)
-    print(f"  {'TOTAL':<32s}: {len(all_records):>6d} records")
-
-    if not all_records:
-        print("\nERROR: No source records found. Check dataset paths.")
+    if args.overwrite:
+        args.output.unlink(missing_ok=True)
+    completed = read_jsonl(args.output) if args.output.exists() else []
+    validate_completed_prefix(source, completed)
+    if len(completed) == len(source):
+        print(f"Already complete: {args.output} ({len(completed)} records)")
         return
 
-    # ── Step 2: Truncate ─────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 2: Truncating source texts to 1024 tokens")
-    print("=" * 60)
-    for rec in all_records:
-        rec["source_text"] = truncate_to_tokens(rec["source_text"], MAX_CONTEXT_TOKENS)
-
-    # Dry-run: keep exactly 1 record
-    if args.dry_run:
-        all_records = all_records[:1]
-        print(f"  [DRY RUN] Reduced to {len(all_records)} record(s)")
-
-    # ── Step 3: Similarity model ─────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 3: Loading similarity model (faithfulness filter)")
-    print("=" * 60)
-    print("  Loading: paraphrase-multilingual-MiniLM-L12-v2")
-    sim_model = SentenceTransformer(
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    client = AsyncOpenAI(
+        api_key=os.getenv(args.api_key_env, "EMPTY"),
+        base_url=normalize_base_url(args.base_url),
+        timeout=REQUEST_TIMEOUT,
     )
+    semaphore = asyncio.Semaphore(args.concurrency)
 
-    # ── Step 4: Generation ───────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 4: Qwen3-32B Oracle Teacher → master records")
-    print("=" * 60)
-    master_records = await generate_master(
-        all_records,
-        sim_model,
-        concurrency=concurrency,
-        max_per_style=max_per_style,
+    print(f"Input: {args.input} ({len(source)} records)")
+    print(f"Output: {args.output}")
+    print(f"Resume from row: {len(completed)}")
+    print(f"Model: {args.model} @ {normalize_base_url(args.base_url)}")
+
+    try:
+        for start in range(len(completed), len(source), args.batch_size):
+            batch = source[start : start + args.batch_size]
+            outcomes = await asyncio.gather(
+                *[
+                    process_record(record, client, args, semaphore)
+                    for record in batch
+                ],
+                return_exceptions=True,
+            )
+            errors = [result for result in outcomes if isinstance(result, Exception)]
+            if errors:
+                raise RuntimeError(
+                    f"Batch {start + 1}-{start + len(batch)} failed; "
+                    f"nothing was written. First error: {errors[0]}"
+                )
+            append_jsonl(args.output, outcomes)
+            print(f"Completed {start + len(batch)}/{len(source)}", flush=True)
+    finally:
+        await client.close()
+
+    print(f"Saved {len(source)} structure records to {args.output}")
+
+
+def parse_args() -> argparse.Namespace:
+    repo_root = Path(__file__).resolve().parents[3]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=repo_root / "data" / "vietnamese" / "master_data.jsonl",
     )
-    total_in  = len(all_records)
-    total_out = len(master_records)
-    print(f"\n  Passed similarity filter: {total_out} / {total_in} records "
-          f"({100*total_out/max(total_in,1):.1f}%)")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=repo_root / "data" / "vietnamese" / "master_dataset.jsonl",
+    )
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--api-key-env", default="QWEN_API_KEY")
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--retries", type=int, default=3)
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--overwrite", action="store_true")
+    return parser.parse_args()
 
-    if not master_records:
-        print("  WARNING: 0 records passed. Check API output and similarity threshold.")
-        return
 
-    # ── Step 5: Save master JSONL ────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 5: Saving master_dataset.jsonl")
-    print("=" * 60)
-    random.seed(42)
-    random.shuffle(master_records)
-
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        for rec in master_records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    print(f"  Saved: {OUTPUT_FILE}  ({total_out} records)")
-
-    # ── Step 6: Statistics ───────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 6: Dataset statistics")
-    print("=" * 60)
-    print(f"  {'Style':<20s}  {'Count':>6s}  {'Avg Sim':>8s}")
-    print("  " + "-" * 40)
-    for sk in STYLES:
-        subset = [r for r in master_records if r["style_key"] == sk]
-        if not subset:
-            continue
-        avg_sim = sum(r["similarity"] for r in subset) / len(subset)
-        print(f"  {sk:<20s}  {len(subset):>6d}  {avg_sim:>8.4f}")
-
-    # ── Step 7: Validate ─────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("Step 7: Schema validation")
-    print("=" * 60)
-    validate_master(OUTPUT_FILE)
-
-    # ── Step 8: Show dry-run sample ──────────────────────────────────
-    if args.dry_run and master_records:
-        print("\n" + "=" * 60)
-        print("Step 8: [DRY RUN] Sample output")
-        print("=" * 60)
-        sample = master_records[0]
-        for field in REQUIRED_FIELDS:
-            val = str(sample.get(field, ""))
-            preview = val[:120].replace("\n", " ") + ("..." if len(val) > 120 else "")
-            print(f"  {field:<22s}: {preview}")
-
-    print("\nDone.")
+def main() -> None:
+    asyncio.run(run(parse_args()))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

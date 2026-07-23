@@ -1,0 +1,7 @@
+{
+  "training_mode": "lora", "precision": "bf16", "quantization": "none",
+  "batch_size": 4, "grad_accum": 4, "epochs": 3, "lr": 0.0001,
+  "max_seq_len": 4096, "gradient_checkpointing": true, "optim": "adamw_torch_fused",
+  "lora_r": 64, "lora_alpha": 128
+}
+

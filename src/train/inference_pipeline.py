@@ -1,72 +1,52 @@
+#!/usr/bin/env python3
+"""Run the local Classifier -> Structure/Plan Extractor -> Abstractor pipeline."""
 
+from __future__ import annotations
+
+import argparse
+import json
 import os
 import re
-import json
-import argparse
-from typing import Optional
+from pathlib import Path
 
 import torch
 from transformers import (
-    AutoTokenizer,
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
+    AutoTokenizer,
     BitsAndBytesConfig,
 )
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Default model paths  (update if your .space IDs differ)
-# ──────────────────────────────────────────────────────────────────────────────
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# extractor/ and abstractor/ are symlink directories created by the FPT CLI.
-# Every file inside (model.safetensors, tokenizer.json, …) is a symlink that
-# resolves to the real file stored under .space/<model-id>/<version-id>/.
-# Using the top-level symlink dir is cleaner and works identically.
-DEFAULT_CLASSIFIER_PATH = os.path.join(BASE_DIR, "classifier_checkpoints", "best_xlmr")
-DEFAULT_EXTRACTOR_PATH  = os.path.join(BASE_DIR, "extractor")   # symlinks → .space/
-DEFAULT_ABSTRACTOR_PATH = os.path.join(BASE_DIR, "abstractor")  # symlinks → .space/
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Label maps  (must match finetune_classifier.py)
-# ──────────────────────────────────────────────────────────────────────────────
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CLASSIFIER_PATH = (
+    REPO_ROOT / "checkpoints" / "classifier" / "xlm-roberta-base" / "final_adapter"
+)
+DEFAULT_EXTRACTOR_PATH = (
+    REPO_ROOT / "checkpoints" / "extractor" / "Qwen2.5-0.5B-Instruct" / "final_adapter"
+)
+DEFAULT_ABSTRACTOR_PATH = (
+    REPO_ROOT / "checkpoints" / "abstractor" / "Qwen2.5-0.5B-Instruct" / "final_adapter"
+)
 
 LABEL_MAP: dict[int, str] = {
     0: "Báo chí",
-    1: "Chính luận",
-    2: "Khoa học",
+    1: "Khoa học",
+    2: "Chính luận",
     3: "Hành chính",
-    4: "Sinh hoạt",
 }
-
-# Internal style key for structure tagging (same as prep_data.py)
-_LABEL_TO_STYLE_KEY: dict[int, str] = {
+STYLE_KEYS: dict[int, str] = {
     0: "báo_chí",
-    1: "chính_luận",
-    2: "khoa_học",
+    1: "khoa_học",
+    2: "chính_luận",
     3: "hành_chính",
-    4: "mạng_xã_hội",
 }
 
-STRUCTURE_LABELS: dict[str, str] = {
-    "báo_chí":     "inverted-pyramid",
-    "chính_luận":  "premise-argument-conclusion",
-    "khoa_học":    "problem-method-result",
-    "hành_chính":  "directive-formal",
-    "mạng_xã_hội": "chronological-narrative",
-}
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Prompt templates  (copied verbatim from prep_data.py / split_master_dataset.py)
-# ──────────────────────────────────────────────────────────────────────────────
-
-# System prompts — must exactly match split_master_dataset.py (training-time format)
 EXTRACTOR_SYSTEM = (
     "Bạn là một mô hình AI chuyên trích xuất thông tin tiếng Việt. "
     "Nhiệm vụ của bạn là xác định chuỗi cấu trúc dựa trên văn phong được yêu cầu, "
     "sau đó trích xuất 2-3 câu then chốt nhất từ văn bản gốc."
 )
-
 ABSTRACTOR_SYSTEM = (
     "Bạn là một mô hình AI chuyên tóm tắt văn bản tiếng Việt. "
     "Bạn phải viết bản tóm tắt trừu tượng tuân thủ nghiêm ngặt chuỗi cấu trúc được yêu cầu, "
@@ -74,146 +54,113 @@ ABSTRACTOR_SYSTEM = (
 )
 
 
-def build_extractor_user(source_text: str, style_display: str) -> str:
-    """Extractor user turn — matches split_master_dataset.py make_extractor_record()."""
-    return (
-        f"[Văn phong: {style_display}]\n\n"
-        f"Văn bản gốc:\n{source_text}"
-    )
+def build_extractor_messages(text: str, style: str) -> list[dict]:
+    """Build the same structure-and-plan prompt used during extractor SFT."""
+    return [
+        {"role": "system", "content": EXTRACTOR_SYSTEM},
+        {
+            "role": "user",
+            "content": f"[Văn phong: {style}]\n\nVăn bản gốc:\n{text}",
+        },
+    ]
 
 
-def build_abstractor_user(
-    source_text: str,
-    style_display: str,
+def build_abstractor_messages(
+    text: str,
+    style: str,
     structure: str,
-    plan_block: str,
-) -> str:
-    """
-    Abstractor user turn — matches split_master_dataset.py make_abstractor_record().
-    Format: [Văn phong] + [Cấu trúc] + plan + source text.
-    """
-    return (
-        f"[Văn phong: {style_display}]\n"
-        f"[Cấu trúc: {structure}]\n\n"
-        f"{plan_block}\n\n"
-        f"Văn bản gốc:\n{source_text}"
-    )
+    plan: str,
+) -> list[dict]:
+    """Build the same style + structure + plan prompt used during abstractor SFT."""
+    return [
+        {"role": "system", "content": ABSTRACTOR_SYSTEM},
+        {
+            "role": "user",
+            "content": (
+                f"[Văn phong: {style}]\n"
+                f"[Cấu trúc: {structure}]\n\n"
+                f"{plan}\n\n"
+                f"Văn bản gốc:\n{text}"
+            ),
+        },
+    ]
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Parsing helpers
-# ──────────────────────────────────────────────────────────────────────────────
-
-def strip_thinking(text: str) -> str:
-    """Remove Qwen3 <think>...</think> reasoning blocks, even if unclosed."""
-    # First, strip all perfectly closed think blocks
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    
-    # Check if there is an unclosed <think> tag left
-    start = text.find("<think>")
-    if start != -1:
-        # Search for boundaries that indicate the end of reasoning
-        tag_start = text.find("<summary>", start)
-        plan_start = text.find("<plan>", start)
-        
-        stops = [s for s in (tag_start, plan_start) if s != -1]
-        
-        # Also look for a structural label like `[Label]:` as a boundary
-        label_match = re.search(r"\n\s*\[.*?\]\s*:", text[start:])
-        if label_match:
-            stops.append(start + label_match.start())
-            
-        if stops:
-            # Strip from <think> to the first boundary
-            text = text[:start] + text[min(stops):]
-        else:
-            # Fallback: We can't find where reasoning ends. 
-            # To avoid returning an empty string, just remove the <think> literal.
-            text = text.replace("<think>", "", 1)
-            
+def strip_model_wrappers(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
     return text.strip()
 
 
-def extract_tag(text: str, tag: str) -> str:
-    """Pull content from <tag>...</tag>; returns stripped inner text or ''."""
-    m = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
-    return m.group(1).strip() if m else ""
+STRUCTURE_RE = re.compile(r"\[Cấu trúc:\s*([^\]]+)\]", re.IGNORECASE)
 
 
-# Pattern: [Label] or [Label]: at the start of a line
-_LABEL_RE = re.compile(r"^\[[^\]]+\]\s*:?\s*", re.MULTILINE)
+def parse_extractor_output(text: str) -> tuple[str, str]:
+    """Parse an extractor response into its structure label and plan."""
+    text = strip_model_wrappers(text)
+    match = STRUCTURE_RE.search(text)
+    structure = match.group(1).strip() if match else ""
+    plan = text[match.end():].strip() if match else text
+    tagged_plan = re.search(r"<plan>(.*?)</plan>", plan, flags=re.DOTALL)
+    if tagged_plan:
+        plan = tagged_plan.group(1).strip()
+    return structure, plan
 
 
-def naturalize_summary(text: str) -> str:
-    """
-    Strip structural annotation labels from the abstractor's output and join
-    the remaining sentences into fluent natural-language prose.
-
-    The abstractor is trained to output structured segments like:
-        [Tiêu điểm]: Khang Điền hợp tác ...
-        [Bối cảnh]: Coteccons là ...
-        [Chi tiết]: Coteccons đảm nhận ...
-
-    This function removes the bracketed labels and merges the remaining
-    sentences into a single paragraph for end-user consumption.
-
-    Keep the raw structured output for GRPO training / evaluation;
-    only call this for final display or downstream NLP.
-    """
-    # Remove <summary> wrapper if present
-    inner = extract_tag(text, "summary")
-    if not inner:
-        inner = text.strip()
-
-    # Strip [Label]: prefixes from each line
-    clean = _LABEL_RE.sub("", inner)
-
-    # Collapse blank lines, join into a single paragraph
-    sentences = [s.strip() for s in clean.split("\n") if s.strip()]
-    return " ".join(sentences)
+def parse_abstractor_output(text: str) -> str:
+    """Return the <summary> body, falling back to the model's plain response."""
+    text = strip_model_wrappers(text)
+    match = re.search(r"<summary>(.*?)</summary>", text, flags=re.DOTALL)
+    return (match.group(1) if match else text).strip()
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Extractor output parser
-# ──────────────────────────────────────────────────────────────────────────────
-# NOTE: The heuristic tag_structure() from prep_data.py is NOT used here.
-# After SFT the extractor learned to output its own structure tag as the first
-# line of the assistant response:
-#   [Cấu trúc: inverted-pyramid]
-#
-#   <key sentence 1>\n<key sentence 2>…
-# We parse that directly — no hand-crafted rules needed.
-
-_STRUCT_RE = re.compile(r"\[Cấu trúc:\s*([^\]]+)\]", re.IGNORECASE)
-
-
-def parse_extractor_output(raw: str) -> tuple[str, str]:
-    """
-    Parse the extractor's assistant output into (structure_tag, key_sentences).
-
-    Training format (split_master_dataset.py make_extractor_record):
-        assistant: "[Cấu trúc: {target_struct}]\n\n{key_sentences}"
-
-    Returns:
-        structure    — e.g. "inverted-pyramid"  (empty str if not found)
-        key_sentences — the extracted sentences (everything after the tag line)
-    """
-    raw = raw.strip()
-    m = _STRUCT_RE.search(raw)
-    structure = m.group(1).strip() if m else ""
-
-    if m:
-        # Drop the [Cấu trúc: ...] line; keep everything that follows
-        after = raw[m.end():].strip()
-    else:
-        after = raw
-
-    return structure, after
+def _require_source(source: str | Path, allow_hub: bool, name: str) -> tuple[str, bool]:
+    source = str(source)
+    local_path = Path(source).expanduser()
+    if local_path.is_dir():
+        return str(local_path), True
+    if local_path.is_absolute():
+        raise FileNotFoundError(f"Local {name} directory not found: {local_path}")
+    if allow_hub:
+        return source, False
+    raise FileNotFoundError(
+        f"Local {name} directory not found: {source}. "
+        "Provide a local path or explicitly pass --allow-hub."
+    )
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Model loader helpers
-# ──────────────────────────────────────────────────────────────────────────────
+def _adapter_base(adapter_path: str, explicit_base: str | None) -> str:
+    if explicit_base:
+        return explicit_base
+    config_path = Path(adapter_path) / "adapter_config.json"
+    with config_path.open(encoding="utf-8") as file:
+        config = json.load(file)
+    base = config.get("base_model_name_or_path")
+    if not base:
+        raise ValueError(
+            f"No base_model_name_or_path in {config_path}; provide an explicit base model"
+        )
+    return str(base)
+
+
+def _tokenizer_source(
+    checkpoint: str,
+    base: str | None,
+    explicit_tokenizer: str | None,
+) -> str:
+    if explicit_tokenizer:
+        return explicit_tokenizer
+    if Path(checkpoint, "tokenizer_config.json").is_file():
+        return checkpoint
+    return base or checkpoint
+
+
+def _dtype(device: str):
+    if not device.startswith("cuda"):
+        return torch.float32
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
 
 def _bnb_config() -> BitsAndBytesConfig:
     return BitsAndBytesConfig(
@@ -224,412 +171,445 @@ def _bnb_config() -> BitsAndBytesConfig:
     )
 
 
-def load_classifier(path: str, device: str):
-    """Load XLM-R sequence classifier.  Returns (model, tokenizer)."""
-    print(f"  [Classifier] Loading from: {path}")
-    tokenizer = AutoTokenizer.from_pretrained(path)
+def load_classifier(
+    checkpoint: str | Path,
+    device: str,
+    *,
+    base_model: str | None = None,
+    tokenizer_path: str | None = None,
+    allow_hub: bool = False,
+):
+    checkpoint, checkpoint_local = _require_source(
+        checkpoint, allow_hub, "classifier checkpoint"
+    )
+    is_adapter = checkpoint_local and Path(checkpoint, "adapter_config.json").is_file()
+    base = _adapter_base(checkpoint, base_model) if is_adapter else None
+    model_source, model_local = _require_source(
+        base or checkpoint, allow_hub, "classifier base model"
+    )
+    tokenizer_source, tokenizer_local = _require_source(
+        _tokenizer_source(checkpoint, base, tokenizer_path),
+        allow_hub,
+        "classifier tokenizer",
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_source, local_files_only=tokenizer_local
+    )
     model = AutoModelForSequenceClassification.from_pretrained(
-        path, torch_dtype=torch.float16 if device == "cuda" else torch.float32
-    ).to(device)
-    model.eval()
-    return model, tokenizer
-
-
-def load_causal_lm(path: str, device: str, load_in_4bit: bool = False):
-    """Load a Qwen causal LM (either full model or LoRA adapter). Returns (model, tokenizer)."""
-    import os
-    import json
-    
-    print(f"  [CausalLM]   Loading from: {path}")
-    
-    adapter_config_path = os.path.join(path, "adapter_config.json")
-    is_adapter = os.path.exists(adapter_config_path)
-    
-    if is_adapter:
-        with open(adapter_config_path, "r", encoding="utf-8") as f:
-            adapter_config = json.load(f)
-        base_model_path = adapter_config.get("base_model_name_or_path")
-        if not base_model_path:
-            raise ValueError(f"Could not find base_model_name_or_path in {adapter_config_path}")
-            
-        if not os.path.exists(base_model_path) and base_model_path.startswith("/"):
-            parts = base_model_path.rstrip("/").split("/")
-            if len(parts) >= 2:
-                fallback_repo = f"{parts[-2]}/{parts[-1]}"
-                print(f"  [CausalLM]   Base model path {base_model_path} not found. Falling back to repo: {fallback_repo}")
-                base_model_path = fallback_repo
-                
-        print(f"  [CausalLM]   Detected adapter. Loading base model: {base_model_path}")
-        model_path = base_model_path
-        # Use adapter's tokenizer if saved, else base model's
-        tokenizer_path = path if os.path.exists(os.path.join(path, "tokenizer_config.json")) else base_model_path
-    else:
-        model_path = path
-        tokenizer_path = path
-
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True, use_fast=False)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"   # for generation
-
-    kwargs: dict = {"trust_remote_code": True}
-    if load_in_4bit and device == "cuda":
-        kwargs["quantization_config"] = _bnb_config()
-        kwargs["device_map"]          = "auto"
-    else:
-        # Use 'auto' to let transformers choose bfloat16/float16 based on the model's config
-        # This prevents NaN loss/probabilities caused by forced float16 downcasting.
-        kwargs["torch_dtype"] = "auto" if device == "cuda" else torch.float32
-        kwargs["device_map"]  = device
-
-    model = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
-    
+        model_source,
+        local_files_only=model_local,
+        num_labels=len(LABEL_MAP),
+        id2label=LABEL_MAP,
+        label2id={label: index for index, label in LABEL_MAP.items()},
+        torch_dtype=_dtype(device),
+    )
     if is_adapter:
         from peft import PeftModel
-        print(f"  [CausalLM]   Merging adapter from: {path}")
-        model = PeftModel.from_pretrained(model, path)
-        model = model.merge_and_unload()
 
+        model = PeftModel.from_pretrained(
+            model, checkpoint, local_files_only=True
+        )
+    model.to(device).eval()
+    return model, tokenizer
+
+
+def load_causal_lm(
+    checkpoint: str | Path,
+    device: str,
+    *,
+    base_model: str | None = None,
+    tokenizer_path: str | None = None,
+    allow_hub: bool = False,
+    load_in_4bit: bool = False,
+):
+    checkpoint, checkpoint_local = _require_source(
+        checkpoint, allow_hub, "causal-LM checkpoint"
+    )
+    is_adapter = checkpoint_local and Path(checkpoint, "adapter_config.json").is_file()
+    base = _adapter_base(checkpoint, base_model) if is_adapter else None
+    model_source, model_local = _require_source(
+        base or checkpoint, allow_hub, "causal-LM base model"
+    )
+    tokenizer_source, tokenizer_local = _require_source(
+        _tokenizer_source(checkpoint, base, tokenizer_path),
+        allow_hub,
+        "causal-LM tokenizer",
+    )
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_source,
+        trust_remote_code=True,
+        local_files_only=tokenizer_local,
+    )
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+
+    if load_in_4bit and not device.startswith("cuda"):
+        raise ValueError("4-bit inference requires a CUDA device")
+    model_kwargs = {
+        "trust_remote_code": True,
+        "torch_dtype": _dtype(device),
+    }
+    if load_in_4bit:
+        model_kwargs.update(
+            quantization_config=_bnb_config(),
+            device_map={"": device},
+        )
+    model = AutoModelForCausalLM.from_pretrained(
+        model_source, local_files_only=model_local, **model_kwargs
+    )
+    if not load_in_4bit:
+        model.to(device)
+    if is_adapter:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(
+            model, checkpoint, local_files_only=True
+        )
     model.eval()
     return model, tokenizer
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Stage implementations
-# ──────────────────────────────────────────────────────────────────────────────
+def _model_device(model) -> torch.device:
+    for parameter in model.parameters():
+        if parameter.device.type != "meta":
+            return parameter.device
+    raise RuntimeError("Could not determine model input device")
 
-@torch.no_grad()
+
+def _generate(
+    model,
+    tokenizer,
+    messages: list[dict],
+    *,
+    max_input_tokens: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+) -> str:
+    prompt = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    inputs = tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=max_input_tokens,
+    ).to(_model_device(model))
+    generation_args = {
+        "max_new_tokens": max_new_tokens,
+        "do_sample": temperature > 0,
+        "pad_token_id": tokenizer.pad_token_id,
+        "eos_token_id": tokenizer.eos_token_id,
+    }
+    if temperature > 0:
+        generation_args.update(temperature=temperature, top_p=top_p)
+    with torch.inference_mode():
+        output_ids = model.generate(**inputs, **generation_args)
+    new_ids = output_ids[0, inputs["input_ids"].shape[-1] :]
+    return strip_model_wrappers(tokenizer.decode(new_ids, skip_special_tokens=True))
+
+
+@torch.inference_mode()
 def run_classifier(
     text: str,
     model,
     tokenizer,
-    device: str,
-    max_length: int = 256,
-) -> tuple[int, str, str]:
-    """
-    Stage 1: Classify style.
-
-    Returns:
-        label_id   (int) — 0-4
-        label_name (str) — e.g. "Báo chí"  (used as [Văn phong:] in extractor)
-        style_key  (str) — e.g. "báo_chí"
-    """
-    enc = tokenizer(
+    *,
+    max_length: int = 512,
+) -> tuple[int, str, str, float]:
+    device = _model_device(model)
+    inputs = tokenizer(
         text,
         truncation=True,
         max_length=max_length,
         return_tensors="pt",
-        padding=True,
     ).to(device)
+    probabilities = model(**inputs).logits.softmax(dim=-1)[0]
+    style_id = int(probabilities.argmax().item())
+    if style_id not in LABEL_MAP:
+        raise ValueError(f"Classifier returned invalid style ID: {style_id}")
+    return (
+        style_id,
+        LABEL_MAP[style_id],
+        STYLE_KEYS[style_id],
+        float(probabilities[style_id].item()),
+    )
 
-    logits     = model(**enc).logits
-    label_id   = int(logits.argmax(dim=-1).item())
-    label_name = LABEL_MAP[label_id]
-    style_key  = _LABEL_TO_STYLE_KEY[label_id]
 
-    return label_id, label_name, style_key
-
-
-@torch.no_grad()
 def run_extractor(
-    source_text: str,
-    style_display: str,
+    text: str,
+    style: str,
     model,
     tokenizer,
-    device: str,
-    max_new_tokens: int = 512,
-    temperature: float = 0.3,
+    *,
+    max_input_tokens: int = 4096,
+    max_new_tokens: int = 2048,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
 ) -> tuple[str, str]:
-    """
-    Stage 2: Extract structure tag + key sentences.
-
-    The SFT extractor was trained to output:
-        [Cấu trúc: {structure}]\n\n{key_sentences}
-
-    Returns:
-        structure     — tag parsed from model output (e.g. "inverted-pyramid")
-        key_sentences — the extracted sentences block
-    """
-    messages = [
-        {"role": "system", "content": EXTRACTOR_SYSTEM},
-        {"role": "user",   "content": build_extractor_user(source_text, style_display)},
-    ]
-    prompt = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
+    raw = _generate(
+        model,
+        tokenizer,
+        build_extractor_messages(text, style),
+        max_input_tokens=max_input_tokens,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_p=top_p,
     )
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-
-    with torch.inference_mode():
-        out_ids = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            do_sample=temperature > 0,
-            pad_token_id=tokenizer.eos_token_id,
-        )
-
-    new_ids = out_ids[0][inputs["input_ids"].shape[-1]:]
-    raw = tokenizer.decode(new_ids, skip_special_tokens=True)
-    raw = strip_thinking(raw)
-
-    # Model output owns the structure tag — parse it directly
-    structure, key_sentences = parse_extractor_output(raw)
-    return structure, key_sentences
+    return parse_extractor_output(raw)
 
 
-@torch.no_grad()
 def run_abstractor(
-    source_text: str,
-    style_display: str,
+    text: str,
+    style: str,
     structure: str,
-    plan_block: str,
+    plan: str,
     model,
     tokenizer,
-    device: str,
-    max_new_tokens: int = 768,
-    temperature: float = 0.4,
-) -> tuple[str, str]:
-    """
-    Stage 3: Generate abstractive summary → <plan> + <summary> blocks.
-
-    The abstractor is trained to output both tags; we extract <summary>.
-    Returns (plan_from_abstractor, summary_text).
-    """
-    messages = [
-        {"role": "system", "content": ABSTRACTOR_SYSTEM},
-        {"role": "user",   "content": build_abstractor_user(
-            source_text, style_display, structure, plan_block
-        )},
-    ]
-    prompt = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
+    *,
+    max_input_tokens: int = 4096,
+    max_new_tokens: int = 512,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+) -> str:
+    summary = _generate(
+        model,
+        tokenizer,
+        build_abstractor_messages(text, style, structure, plan),
+        max_input_tokens=max_input_tokens,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_p=top_p,
     )
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-
-    with torch.inference_mode():
-        out_ids = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            do_sample=temperature > 0,
-            pad_token_id=tokenizer.eos_token_id,
-        )
-
-    new_ids = out_ids[0][inputs["input_ids"].shape[-1]:]
-    raw = tokenizer.decode(new_ids, skip_special_tokens=True)
-    raw = strip_thinking(raw)
-
-    plan    = extract_tag(raw, "plan")
-    summary = extract_tag(raw, "summary")
-
-    # Fallback: abstractor might just output <summary> directly
+    summary = parse_abstractor_output(summary)
     if not summary:
-        summary = raw.strip()
+        raise ValueError("Abstractor returned an empty summary")
+    return summary
 
-    return plan, summary
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Full pipeline
-# ──────────────────────────────────────────────────────────────────────────────
 
 class SummarizationPipeline:
-    """
-    Three-stage local pipeline: Classify → Extract → Abstract.
-    All models are loaded once and kept in memory.
-    """
+    """Load the three local models once and run them sequentially."""
 
     def __init__(
         self,
-        classifier_path: str  = DEFAULT_CLASSIFIER_PATH,
-        extractor_path: str   = DEFAULT_EXTRACTOR_PATH,
-        abstractor_path: str  = DEFAULT_ABSTRACTOR_PATH,
-        device: Optional[str] = None,
-        load_in_4bit: bool    = False,
-        naturalize: bool      = False,   # strip [Label]: markers from final summary
+        classifier_path: str | Path = DEFAULT_CLASSIFIER_PATH,
+        extractor_path: str | Path = DEFAULT_EXTRACTOR_PATH,
+        abstractor_path: str | Path = DEFAULT_ABSTRACTOR_PATH,
+        *,
+        classifier_base_model: str | None = None,
+        extractor_base_model: str | None = None,
+        abstractor_base_model: str | None = None,
+        classifier_tokenizer: str | None = None,
+        extractor_tokenizer: str | None = None,
+        abstractor_tokenizer: str | None = None,
+        device: str | None = None,
+        allow_hub: bool = False,
+        load_in_4bit: bool = False,
+        classifier_max_length: int = 512,
+        max_input_tokens: int = 4096,
+        extractor_max_new_tokens: int = 2048,
+        abstractor_max_new_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 0.9,
     ):
-        self.device      = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.naturalize  = naturalize
-        print(f"\n{'=' * 60}")
-        print(f"  Summarization Pipeline — device: {self.device}")
-        print(f"{'=' * 60}")
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.classifier_max_length = classifier_max_length
+        self.max_input_tokens = max_input_tokens
+        self.extractor_max_new_tokens = extractor_max_new_tokens
+        self.abstractor_max_new_tokens = abstractor_max_new_tokens
+        self.temperature = temperature
+        self.top_p = top_p
+        if not 0 <= temperature:
+            raise ValueError("temperature must be non-negative")
+        if not 0 < top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if not allow_hub:
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            os.environ["HF_HUB_OFFLINE"] = "1"
 
-        print("\n[1/3] Loading Classifier (XLM-RoBERTa) …")
-        self.clf_model, self.clf_tok = load_classifier(classifier_path, self.device)
-
-        print("\n[2/3] Loading Extractor (Qwen3-0.6B merged) …")
-        self.ext_model, self.ext_tok = load_causal_lm(
-            extractor_path, self.device, load_in_4bit
+        print(f"Loading pipeline on {self.device}")
+        self.classifier, self.classifier_tokenizer = load_classifier(
+            classifier_path,
+            self.device,
+            base_model=classifier_base_model,
+            tokenizer_path=classifier_tokenizer,
+            allow_hub=allow_hub,
         )
-
-        print("\n[3/3] Loading Abstractor (Qwen3-0.6B merged) …")
-        self.abs_model, self.abs_tok = load_causal_lm(
-            abstractor_path, self.device, load_in_4bit
+        self.extractor, self.extractor_tokenizer = load_causal_lm(
+            extractor_path,
+            self.device,
+            base_model=extractor_base_model,
+            tokenizer_path=extractor_tokenizer,
+            allow_hub=allow_hub,
+            load_in_4bit=load_in_4bit,
         )
-
-        print("\n✅  All models loaded.\n")
+        self.abstractor, self.abstractor_tokenizer = load_causal_lm(
+            abstractor_path,
+            self.device,
+            base_model=abstractor_base_model,
+            tokenizer_path=abstractor_tokenizer,
+            allow_hub=allow_hub,
+            load_in_4bit=load_in_4bit,
+        )
 
     def __call__(
         self,
-        source_text: str,
-        verbose: bool = True,
+        text: str,
+        *,
+        verbose: bool = False,
     ) -> dict:
-        """
-        Run the full pipeline on a single source text.
-
-        Returns a dict with all intermediate and final outputs:
-          {
-            "source_text":    str,
-            "style_label":    str,   # e.g. "Báo chí"
-            "style_key":      str,   # e.g. "báo_chí"
-            "structure":      str,   # e.g. "inverted-pyramid"
-            "plan":           str,   # key sentences from Extractor
-            "summary":        str,   # final abstractive summary
-          }
-        """
-        if verbose:
-            print("─" * 60)
-            print(f"[Stage 1] Classifying style …")
-
-        label_id, label_name, style_key = run_classifier(
-            source_text, self.clf_model, self.clf_tok, self.device
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty string")
+        style_id, style, style_key, confidence = run_classifier(
+            text,
+            self.classifier,
+            self.classifier_tokenizer,
+            max_length=self.classifier_max_length,
         )
-        style_display = label_name   # e.g. "Báo chí" → [Văn phong: Báo chí]
-
         if verbose:
-            print(f"  → Style : {label_name} (id={label_id}, key={style_key})")
-            print(f"\n[Stage 2] Extractor → structure + key sentences …")
+            print(f"style={style} id={style_id} confidence={confidence:.4f}")
 
-        # Structure is determined by the fine-tuned extractor itself,
-        # NOT by any heuristic — it was trained to output [Cấu trúc: ...]
         structure, plan = run_extractor(
-            source_text, style_display,
-            self.ext_model, self.ext_tok, self.device,
+            text,
+            style,
+            self.extractor,
+            self.extractor_tokenizer,
+            max_input_tokens=self.max_input_tokens,
+            max_new_tokens=self.extractor_max_new_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
         )
-
         if verbose:
-            print(f"  → Structure (from model): {structure or '(not found)'}")
-            print(f"  → Plan:\n    {plan[:200]}{'…' if len(plan) > 200 else ''}")
-            print(f"\n[Stage 3] Abstractor → summary …")
+            print(f"structure={structure or '(not found)'}")
+            print(f"plan={plan}")
 
-        _, summary = run_abstractor(
-            source_text, style_display, structure, plan,
-            self.abs_model, self.abs_tok, self.device,
+        summary = run_abstractor(
+            text,
+            style,
+            structure,
+            plan,
+            self.abstractor,
+            self.abstractor_tokenizer,
+            max_input_tokens=self.max_input_tokens,
+            max_new_tokens=self.abstractor_max_new_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
         )
-
-        # Optional: strip [Label]: markers for natural-language output
-        if self.naturalize:
-            summary = naturalize_summary(summary)
-
         if verbose:
-            print(f"  → Summary:\n    {summary}")
-            print("─" * 60)
+            print(f"summary={summary}")
 
         return {
-            "source_text":  source_text,
-            "style_label":  label_name,
-            "style_key":    style_key,
-            "structure":    structure,   # comes from extractor model output
-            "plan":         plan,
-            "summary":      summary,
+            "source_text": text,
+            "style_id": style_id,
+            "style_label": style,
+            "style_key": style_key,
+            "style_confidence": confidence,
+            "structure": structure,
+            "plan": plan,
+            "summary": summary,
+            "observed_len": len(summary.split()),
         }
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# CLI
-# ──────────────────────────────────────────────────────────────────────────────
+def read_input(path: Path) -> list[dict]:
+    records = []
+    with path.open(encoding="utf-8") as file:
+        for line_number, line in enumerate(file, 1):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            text = record.get("source_text", record.get("text"))
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(
+                    f"{path}:{line_number} is missing non-empty 'source_text' or 'text'"
+                )
+            record["source_text"] = text
+            records.append(record)
+    return records
 
-def parse_args():
-    p = argparse.ArgumentParser(
-        description="Full local inference: Classify → Extract → Abstract"
+
+def write_jsonl(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as file:
+        for record in records:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--text")
+    inputs.add_argument(
+        "--input-file", type=Path, help="JSONL containing source_text (or text)"
     )
-    # Input
-    g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--text",        type=str, help="Single source text string")
-    g.add_argument("--input-file",  type=str, help="JSONL with 'source_text' field")
+    parser.add_argument("--output-file", type=Path)
 
-    p.add_argument("--output-file", type=str, default=None,
-                   help="Save results to JSONL (default: print to stdout)")
+    parser.add_argument("--classifier-path", default=str(DEFAULT_CLASSIFIER_PATH))
+    parser.add_argument("--extractor-path", default=str(DEFAULT_EXTRACTOR_PATH))
+    parser.add_argument("--abstractor-path", default=str(DEFAULT_ABSTRACTOR_PATH))
+    parser.add_argument("--classifier-base-model")
+    parser.add_argument("--extractor-base-model")
+    parser.add_argument("--abstractor-base-model")
+    parser.add_argument("--classifier-tokenizer")
+    parser.add_argument("--extractor-tokenizer")
+    parser.add_argument("--abstractor-tokenizer")
+    parser.add_argument("--allow-hub", action="store_true")
 
-    # Model paths
-    p.add_argument("--classifier-path", type=str, default=DEFAULT_CLASSIFIER_PATH)
-    p.add_argument("--extractor-path",  type=str, default=DEFAULT_EXTRACTOR_PATH)
-    p.add_argument("--abstractor-path", type=str, default=DEFAULT_ABSTRACTOR_PATH)
-
-    # Hardware
-    p.add_argument("--device",       type=str, default=None,
-                   help="'cuda' or 'cpu' (default: auto-detect)")
-    p.add_argument("--load-in-4bit", action="store_true",
-                   help="4-bit NF4 quantisation — fits T4/16 GB GPU")
-    p.add_argument("--naturalize",   action="store_true",
-                   help="Strip [Label]: markers from summary for natural-language output")
-
-    return p.parse_args()
+    parser.add_argument("--device", help="cpu, cuda, or cuda:N")
+    parser.add_argument("--load-in-4bit", action="store_true")
+    parser.add_argument("--classifier-max-length", type=int, default=512)
+    parser.add_argument("--max-input-tokens", type=int, default=4096)
+    parser.add_argument("--extractor-max-new-tokens", type=int, default=2048)
+    parser.add_argument("--abstractor-max-new-tokens", type=int, default=512)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=0.9)
+    parser.add_argument("--quiet", action="store_true")
+    return parser.parse_args()
 
 
-def main():
+def main() -> None:
     args = parse_args()
-
     pipeline = SummarizationPipeline(
-        classifier_path = args.classifier_path,
-        extractor_path  = args.extractor_path,
-        abstractor_path = args.abstractor_path,
-        device          = args.device,
-        load_in_4bit    = args.load_in_4bit,
-        naturalize      = args.naturalize,
+        classifier_path=args.classifier_path,
+        extractor_path=args.extractor_path,
+        abstractor_path=args.abstractor_path,
+        classifier_base_model=args.classifier_base_model,
+        extractor_base_model=args.extractor_base_model,
+        abstractor_base_model=args.abstractor_base_model,
+        classifier_tokenizer=args.classifier_tokenizer,
+        extractor_tokenizer=args.extractor_tokenizer,
+        abstractor_tokenizer=args.abstractor_tokenizer,
+        device=args.device,
+        allow_hub=args.allow_hub,
+        load_in_4bit=args.load_in_4bit,
+        classifier_max_length=args.classifier_max_length,
+        max_input_tokens=args.max_input_tokens,
+        extractor_max_new_tokens=args.extractor_max_new_tokens,
+        abstractor_max_new_tokens=args.abstractor_max_new_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+    )
+    input_records = (
+        [{"source_text": args.text}]
+        if args.text is not None
+        else read_input(args.input_file)
     )
 
-    # ── Collect source texts ──────────────────────────────────────────
-    if args.text:
-        records = [{"source_text": args.text}]
-    else:
-        records = []
-        with open(args.input_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    obj = json.loads(line)
-                    if "source_text" not in obj:
-                        if "messages" in obj:
-                            for msg in obj["messages"]:
-                                if msg.get("role") == "user":
-                                    content = msg.get("content", "")
-                                    if content.startswith("Văn bản gốc:\n"):
-                                        obj["source_text"] = content.replace("Văn bản gốc:\n", "", 1).strip()
-                                        break
-                    
-                    if "source_text" not in obj:
-                        print(f"  WARNING: skipping record without 'source_text' key")
-                        continue
-                    records.append(obj)
-        print(f"Loaded {len(records)} records from {args.input_file}\n")
+    outputs = []
+    for index, record in enumerate(input_records, 1):
+        if not args.quiet:
+            print(f"[{index}/{len(input_records)}]")
+        result = pipeline(record["source_text"], verbose=not args.quiet)
+        outputs.append({**record, **result})
 
-    # ── Run pipeline ──────────────────────────────────────────────────
-    results = []
-    for i, rec in enumerate(records):
-        print(f"\n[{i+1}/{len(records)}] Processing …")
-        result = pipeline(rec["source_text"], verbose=True)
-        # carry over any extra fields from the input record
-        for k, v in rec.items():
-            if k not in result:
-                result[k] = v
-        results.append(result)
-
-    # ── Output ────────────────────────────────────────────────────────
     if args.output_file:
-        with open(args.output_file, "w", encoding="utf-8") as f:
-            for r in results:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        print(f"\n✅  Saved {len(results)} results → {args.output_file}")
+        write_jsonl(args.output_file, outputs)
+        print(f"Saved {len(outputs)} records to {args.output_file}")
     else:
-        print("\n\n" + "=" * 60)
-        print("RESULTS")
-        print("=" * 60)
-        for i, r in enumerate(results):
-            print(f"\n[{i+1}]")
-            print(f"  Style    : {r['style_label']} / {r['structure']}")
-            print(f"  Plan     : {r['plan'][:300]}{'…' if len(r['plan']) > 300 else ''}")
-            print(f"  Summary  : {r['summary']}")
+        for output in outputs:
+            print(json.dumps(output, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

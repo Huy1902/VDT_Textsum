@@ -10,16 +10,73 @@ from transformers import (
 )
 from peft import LoraConfig, prepare_model_for_kbit_training
 from trl import SFTTrainer, SFTConfig
+from training_config import parse_args_with_config
 
 # ──────────────────────────────────────────────────────────────────────
 # Defaults
 # ──────────────────────────────────────────────────────────────────────
 
-BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR    = os.path.join(BASE_DIR, "master_data", "abstractor_dataset")
-DEFAULT_OUT = os.path.join(BASE_DIR, "checkpoints", "abstractor")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
+DATA_DIR = os.path.join(REPO_ROOT, "data", "vietnamese")
+DEFAULT_OUT = os.path.join(REPO_ROOT, "checkpoints", "abstractor")
 
-DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+DEFAULT_MODEL = os.path.join(REPO_ROOT, "models", "Qwen2.5-0.5B-Instruct")
+
+
+def resolve_model_sources(model: str, tokenizer: str | None, allow_hub: bool):
+    """Use local files by default; Hub access must be explicitly enabled."""
+    tokenizer = tokenizer or model
+    if not allow_hub:
+        for name, path in (("model", model), ("tokenizer", tokenizer)):
+            if not os.path.isdir(path):
+                raise FileNotFoundError(
+                    f"Local {name} directory not found: {path}\n"
+                    "Copy a complete base checkpoint to the server, or pass "
+                    "--allow-hub to explicitly permit a Hugging Face model ID."
+                )
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    return model, tokenizer, not allow_hub
+
+def build_abstractor_messages(example: dict) -> list[dict]:
+    """Build a style + structure + plan chat example from a completed master row."""
+    messages = example.get("messages")
+    if isinstance(messages, list):
+        if [message.get("role") for message in messages] != ["system", "user", "assistant"]:
+            raise ValueError("Abstractor messages must be system, user, then assistant")
+        return messages
+
+    required = (
+        "source_text",
+        "origin_style",
+        "target_structure",
+        "key_sentences",
+        "abstractive_summary",
+    )
+    if not all(isinstance(example.get(field), str) and example[field].strip() for field in required):
+        raise ValueError(f"Abstractor row requires: {', '.join(required)}")
+    return [
+        {
+            "role": "system",
+            "content": (
+                "Bạn là một mô hình AI chuyên tóm tắt văn bản tiếng Việt. "
+                "Bạn phải viết bản tóm tắt trừu tượng tuân thủ nghiêm ngặt chuỗi "
+                "cấu trúc được yêu cầu, sử dụng thông tin từ bản kế hoạch <plan> "
+                "và văn bản gốc."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"[Văn phong: {example['origin_style']}]\n"
+                f"[Cấu trúc: {example['target_structure']}]\n\n"
+                f"{example['key_sentences']}\n\n"
+                f"Văn bản gốc:\n{example['source_text']}"
+            ),
+        },
+        {"role": "assistant", "content": example["abstractive_summary"]},
+    ]
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -27,14 +84,18 @@ DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 # ──────────────────────────────────────────────────────────────────────
 
 def parse_args():
-    p = argparse.ArgumentParser(description="SFT Abstractor — DoRA/LoRA on Qwen2.5-0.5B")
+    p = argparse.ArgumentParser(description="SFT Abstractor — LoRA or full fine-tuning")
 
     # Model
-    p.add_argument("--model",        type=str,   default=DEFAULT_MODEL)
+    p.add_argument("--model",        type=str,   default=DEFAULT_MODEL,
+                   help="Local base-model directory")
+    p.add_argument("--tokenizer",    type=str,   default=None,
+                   help="Optional local tokenizer directory; defaults to --model")
+    p.add_argument("--allow-hub",    action="store_true",
+                   help="Allow --model/--tokenizer to be downloaded from Hugging Face Hub")
     p.add_argument("--dry-run",      action="store_true",
                    help="CPU sanity check: 1 step, 4 rows, no save")
-    p.add_argument("--no-dora",      action="store_true",
-                   help="Use plain LoRA instead of DoRA")
+    p.add_argument("--training-mode", choices=("lora", "full"), default="lora")
 
     # Data
     p.add_argument("--train-path",   type=str,
@@ -46,7 +107,7 @@ def parse_args():
     p.add_argument("--epochs",       type=int,   default=3)
     p.add_argument("--lr",           type=float, default=1e-4)
     p.add_argument("--warmup-ratio", type=float, default=0.05)
-    p.add_argument("--max-seq-len",  type=int,   default=1536)
+    p.add_argument("--max-seq-len",  type=int,   default=4096)
     p.add_argument("--batch-size",   type=int,   default=1)
     p.add_argument("--grad-accum",   type=int,   default=16)
     p.add_argument("--logging-steps",type=int,   default=20)
@@ -54,6 +115,12 @@ def parse_args():
     p.add_argument("--save-steps",   type=int,   default=200)
     p.add_argument("--output-dir",   type=str,   default=DEFAULT_OUT)
     p.add_argument("--seed",         type=int,   default=42)
+    p.add_argument("--precision", choices=("fp16", "bf16"), default="fp16")
+    p.add_argument("--quantization", choices=("none", "4bit"), default="4bit",
+                   help="4-bit loading is available only for LoRA")
+    p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction,
+                   default=True)
+    p.add_argument("--optim", default="paged_adamw_8bit")
 
     # LoRA / DoRA
     p.add_argument("--lora-r",       type=int,   default=64)
@@ -65,7 +132,7 @@ def parse_args():
     p.add_argument("--wandb-project",   type=str, default="vdt-abstractor-sft")
     p.add_argument("--wandb-run-name",  type=str, default="")
 
-    return p.parse_args()
+    return parse_args_with_config(p)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -74,7 +141,7 @@ def parse_args():
 
 def log_length_stats(dataset_split, tokenizer, max_seq_len: int, name: str = "train"):
     """Print token-length percentiles."""
-    lengths = [len(tokenizer.encode(ex["text"])) for ex in dataset_split.select(
+    lengths = [len(tokenizer.encode(ex["prompt"] + ex["completion"])) for ex in dataset_split.select(
         range(min(200, len(dataset_split)))
     )]
     if not lengths:
@@ -99,13 +166,20 @@ def main():
     is_dry   = args.dry_run
     has_cuda = torch.cuda.is_available()
     is_main  = int(os.environ.get("LOCAL_RANK", 0)) == 0
+    model_name, tokenizer_name, local_files_only = resolve_model_sources(
+        args.model, args.tokenizer, args.allow_hub
+    )
+    model_tag = os.path.basename(os.path.normpath(model_name))
+    model_output_dir = os.path.join(args.output_dir, model_tag)
 
     if not is_dry and not has_cuda:
         raise RuntimeError("Full training requires CUDA. Use --dry-run for CPU check.")
+    if args.training_mode == "full" and args.quantization != "none":
+        raise ValueError("Full fine-tuning requires --quantization none")
 
-    adapter_type = "LoRA" if args.no_dora else "DoRA"
     print("=" * 64)
-    print(f"  Abstractor SFT — {args.model}  [{adapter_type}]")
+    print(f"  Abstractor SFT — {model_name}  [{args.training_mode}]")
+    print(f"  Loading: {'local only' if local_files_only else 'Hugging Face Hub allowed'}")
     print(f"  Mode : {'DRY-RUN (CPU, 4 rows, 1 step)' if is_dry else 'FULL'}")
     if has_cuda:
         print(f"  GPU  : {torch.cuda.device_count()} × {torch.cuda.get_device_name(0)}")
@@ -114,21 +188,26 @@ def main():
 
     # Model & Tokenizer
     print("\n[1/6] Loading tokenizer …")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_name,
+        trust_remote_code=True,
+        local_files_only=local_files_only,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
     # ── 2. Model ──────────────────────────────────────────────────────
-    print(f"[2/6] Loading model ({args.model}) …")
+    print(f"[2/6] Loading model ({model_name}) …")
     if is_dry:
         model = AutoModelForCausalLM.from_pretrained(
-            args.model,
+            model_name,
             torch_dtype=torch.float32,
             device_map="cpu",
             trust_remote_code=True,
+            local_files_only=local_files_only,
         )
-    else:
+    elif args.quantization == "4bit":
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -137,16 +216,31 @@ def main():
         )
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         model = AutoModelForCausalLM.from_pretrained(
-            args.model,
+            model_name,
             quantization_config=bnb_config,
             device_map={"": local_rank},
             trust_remote_code=True,
+            local_files_only=local_files_only,
             attn_implementation="eager",
         )
         model = prepare_model_for_kbit_training(
-            model, use_gradient_checkpointing=True
+            model, use_gradient_checkpointing=args.gradient_checkpointing
+        )
+    else:
+        dtype = torch.bfloat16 if args.precision == "bf16" else torch.float16
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=dtype,
+            device_map={"": int(os.environ.get("LOCAL_RANK", 0))},
+            trust_remote_code=True,
+            local_files_only=local_files_only,
+            attn_implementation="eager",
         )
     model.config.use_cache = False
+    if not is_dry and args.gradient_checkpointing and args.quantization == "none":
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
 
     # ── 3. Dataset ────────────────────────────────────────────────────
     print("\n[3/6] Loading abstractor_dataset …")
@@ -166,11 +260,12 @@ def main():
     print(f"  Train: {len(dataset['train'])}  |  Val: {len(dataset['validation'])}")
 
     def _fmt(example):
-        return {"text": tokenizer.apply_chat_template(
-            example["messages"],
-            tokenize=False,
-            add_generation_prompt=False,
-        )}
+        messages = build_abstractor_messages(example)
+        prompt = tokenizer.apply_chat_template(
+            messages[:-1], tokenize=False, add_generation_prompt=True
+        )
+        completion = messages[-1]["content"] + tokenizer.eos_token
+        return {"prompt": prompt, "completion": completion}
 
     dataset = dataset.map(
         _fmt,
@@ -179,35 +274,39 @@ def main():
     )
 
     if is_main and not is_dry:
-        print(f"\n  Sample (first 400 chars):\n  {dataset['train'][0]['text'][:400]}…")
+        sample = dataset["train"][0]
+        print(f"\n  Prompt (first 400 chars):\n  {sample['prompt'][:400]}…")
+        print(f"\n  Completion:\n  {sample['completion'][:300]}…")
         log_length_stats(dataset["train"], tokenizer, args.max_seq_len, "train")
         if len(dataset["validation"]) > 0:
             log_length_stats(dataset["validation"], tokenizer, args.max_seq_len, "val")
         print()
 
     # ── 4. LoRA / DoRA config ─────────────────────────────────────────
-    print(f"[4/6] Configuring {adapter_type} adapter …")
-    lora_config = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        target_modules="all-linear",
-        use_dora=not args.no_dora,
-        task_type="CAUSAL_LM",
-    )
+    lora_config = None
+    if args.training_mode == "lora":
+        print("[4/6] Configuring LoRA adapter …")
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules="all-linear",
+            task_type="CAUSAL_LM",
+        )
+    else:
+        print("[4/6] Full fine-tuning: all model parameters are trainable.")
 
     # ── 5. W&B ────────────────────────────────────────────────────────
     use_wandb = not args.no_wandb and not is_dry and is_main
     if use_wandb:
         try:
             import wandb
-            model_tag = args.model.split("/")[-1]
-            run_name  = args.wandb_run_name or f"abstractor-{model_tag}-{adapter_type.lower()}-r{args.lora_r}"
+            run_name = args.wandb_run_name or f"abstractor-{model_tag}-{args.training_mode}"
             wandb.init(
                 project=args.wandb_project,
                 name=run_name,
                 config=vars(args),
-                tags=["sft", "abstractor", adapter_type.lower(), model_tag],
+                tags=["sft", "abstractor", args.training_mode, model_tag],
             )
             os.environ["WANDB_PROJECT"] = args.wandb_project
             print(f"[5/6] W&B run: {wandb.run.url}")
@@ -220,10 +319,9 @@ def main():
     # ── 6. SFTConfig + Trainer ────────────────────────────────────────
     print("[6/6] Building SFTTrainer …")
     training_args = SFTConfig(
-        output_dir=args.output_dir,
+        output_dir=model_output_dir,
         max_length=args.max_seq_len,
         packing=False,
-        dataset_text_field="text",
         completion_only_loss=True,
 
         num_train_epochs=1 if is_dry else args.epochs,
@@ -233,17 +331,20 @@ def main():
         per_device_eval_batch_size=1,
         gradient_accumulation_steps=1 if is_dry else args.grad_accum,
 
-        optim="adamw_torch" if is_dry else "paged_adamw_8bit",
+        optim="adamw_torch" if is_dry else args.optim,
         learning_rate=args.lr,
         warmup_ratio=args.warmup_ratio,
         weight_decay=0.01,
         lr_scheduler_type="cosine",
         max_grad_norm=0.3,
 
-        fp16=False if is_dry else (has_cuda and True),
-        bf16=False,
-        gradient_checkpointing=False if is_dry else True,
-        gradient_checkpointing_kwargs=None if is_dry else {"use_reentrant": False},
+        fp16=False if is_dry else args.precision == "fp16",
+        bf16=False if is_dry else args.precision == "bf16",
+        gradient_checkpointing=False if is_dry else args.gradient_checkpointing,
+        gradient_checkpointing_kwargs=(
+            {"use_reentrant": False}
+            if not is_dry and args.gradient_checkpointing else None
+        ),
 
         logging_strategy="steps",
         logging_steps=1 if is_dry else args.logging_steps,
@@ -300,10 +401,13 @@ def main():
         return
 
     # ── 9. Save ───────────────────────────────────────────────────────
-    adapter_dir = os.path.join(args.output_dir, "final_adapter")
-    trainer.save_model(adapter_dir)
-    tokenizer.save_pretrained(adapter_dir)
-    print(f"\n✅  Adapter saved → {adapter_dir}")
+    final_dir = os.path.join(
+        model_output_dir,
+        "final_adapter" if args.training_mode == "lora" else "final_model",
+    )
+    trainer.save_model(final_dir)
+    tokenizer.save_pretrained(final_dir)
+    print(f"\n✅  {'Adapter' if args.training_mode == 'lora' else 'Model'} saved → {final_dir}")
     print(f"   Final metrics: {result.metrics}")
 
     if use_wandb and is_main:

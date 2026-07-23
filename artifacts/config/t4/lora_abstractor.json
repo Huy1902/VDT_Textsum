@@ -1,0 +1,7 @@
+{
+  "training_mode": "lora", "precision": "fp16", "quantization": "4bit",
+  "batch_size": 1, "grad_accum": 16, "epochs": 3, "lr": 0.0001,
+  "max_seq_len": 2048, "gradient_checkpointing": true, "optim": "paged_adamw_8bit",
+  "lora_r": 32, "lora_alpha": 64
+}
+

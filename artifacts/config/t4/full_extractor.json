@@ -1,0 +1,6 @@
+{
+  "training_mode": "full", "precision": "fp16", "quantization": "none",
+  "batch_size": 1, "grad_accum": 16, "epochs": 3, "lr": 0.00002,
+  "max_seq_len": 1024, "gradient_checkpointing": true, "optim": "adamw_torch"
+}
+
