@@ -12,3 +12,8 @@ resource/*
 wandb/
 __pycache__/
 CLAUDE.md
+data/vietnamese/abstractor_annotated
+data/vietnamese/abstractor_natural
+data/vietnamese/classifier
+data/vietnamese/extractor
+data/vietnamese/splits/

@@ -376,6 +376,7 @@ def main():
         local_files_only=local_files_only,
         num_labels=NUM_LABELS,
         # Pass id2label / label2id for HF inference API compatibility
+        ignore_mismatched_sizes=True,
         id2label=LABEL_KEYS,
         label2id={v: k for k, v in LABEL_KEYS.items()},
     ).to(device)
