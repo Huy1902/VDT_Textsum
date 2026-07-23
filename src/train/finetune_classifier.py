@@ -3,39 +3,36 @@ import os
 import json
 import argparse
 import random
+import math
 import numpy as np
 import torch
 from datetime import datetime, timezone
 from torch.utils.data import Dataset, DataLoader
+from training_config import parse_args_with_config
 
 # ──────────────────────────────────────────────────────────────────────
 # Configuration
 # ──────────────────────────────────────────────────────────────────────
 
-BASE_DIR   = os.path.dirname(__file__)
-DATA_DIR   = os.path.join(BASE_DIR, "master_data", "classifier_dataset")
-CKPT_DIR   = os.path.join(BASE_DIR, "classifier_checkpoints")
-REPORT_DIR = os.path.join(BASE_DIR, "classifier_reports")
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT  = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
+DATA_DIR   = os.path.join(REPO_ROOT, "data", "vietnamese")
+CKPT_DIR   = os.path.join(REPO_ROOT, "checkpoints", "classifier")
+REPORT_DIR = os.path.join(REPO_ROOT, "reports", "classifier")
+DEFAULT_MODEL = os.path.join(REPO_ROOT, "models", "xlm-roberta-base")
 
 SEED       = 42
 MAX_LENGTH = 256          # XLM-R handles up to 512; 256 covers most articles
 
 # Fixed label map — must match split_master_dataset.py
 LABEL_MAP: dict[int, str] = {
-    0: "Báo chí",
-    1: "Chính luận",
-    2: "Khoa học",
-    3: "Hành chính",
-    4: "Sinh hoạt",
+    0: "News",
+    1: "Scientific",
+    2: "Political",
+    3: "Administrative",
 }
+LABEL_KEYS = {0: "news", 1: "scientific", 2: "political", 3: "administrative"}
 NUM_LABELS = len(LABEL_MAP)
-
-MODEL_CHOICES: dict[str, str] = {
-    # Primary: multilingual, no word-segmentation needed → best for prod
-    "xlmr":    "xlm-roberta-base",
-    # Alternative: Vietnamese-specific, requires underthesea word-segmentation
-    "phobert": "vinai/phobert-base-v2",
-}
 
 # ──────────────────────────────────────────────────────────────────────
 # Helpers
@@ -57,6 +54,22 @@ def load_jsonl(path: str) -> list[dict]:
             if line:
                 records.append(json.loads(line))
     return records
+
+
+def resolve_model_sources(model: str, tokenizer: str | None, allow_hub: bool):
+    """Use local files by default; Hub access must be explicitly enabled."""
+    tokenizer = tokenizer or model
+    if not allow_hub:
+        for name, path in (("model", model), ("tokenizer", tokenizer)):
+            if not os.path.isdir(path):
+                raise FileNotFoundError(
+                    f"Local {name} directory not found: {path}\n"
+                    "Provide a complete local checkpoint, or pass --allow-hub "
+                    "to explicitly permit a Hugging Face model ID."
+                )
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    return model, tokenizer, not allow_hub
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -97,7 +110,10 @@ class StyleDataset(Dataset):
 # Training / Evaluation loops
 # ──────────────────────────────────────────────────────────────────────
 
-def train_epoch(model, loader, optimizer, scheduler, device, scaler=None, grad_accum: int = 1) -> tuple[float, float]:
+def train_epoch(
+    model, loader, optimizer, scheduler, device, scaler=None,
+    grad_accum: int = 1, precision: str = "fp32",
+) -> tuple[float, float]:
     model.train()
     total_loss, correct, total = 0.0, 0, 0
 
@@ -105,11 +121,16 @@ def train_epoch(model, loader, optimizer, scheduler, device, scaler=None, grad_a
     for i, batch in enumerate(loader):
         batch = {k: v.to(device) for k, v in batch.items()}
         
-        if scaler is not None:
-            with torch.cuda.amp.autocast():
+        use_amp = device == "cuda" and precision in {"fp16", "bf16"}
+        amp_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+        if use_amp:
+            with torch.autocast(device_type="cuda", dtype=amp_dtype):
                 outputs = model(**batch)
                 loss = outputs.loss / grad_accum
-            scaler.scale(loss).backward()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
         else:
             outputs = model(**batch)
             loss = outputs.loss / grad_accum
@@ -161,21 +182,39 @@ def eval_loop(model, loader, device) -> tuple[float, np.ndarray, np.ndarray]:
 # ──────────────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Fine-tune XLM-R / PhoBERT for Vietnamese style classification"
-    )
+    parser = argparse.ArgumentParser(description="Fine-tune a Vietnamese four-style classifier")
     parser.add_argument(
-        "--model", type=str, default="xlmr", choices=MODEL_CHOICES,
-        help="Backbone: 'xlmr' (default, no seg) or 'phobert' (requires underthesea)"
+        "--model", type=str, default=DEFAULT_MODEL,
+        help="Local base-model directory (default: models/xlm-roberta-base)"
     )
+    parser.add_argument("--tokenizer", type=str, default=None,
+                        help="Optional local tokenizer directory; defaults to --model")
+    parser.add_argument("--allow-hub", action="store_true",
+                        help="Allow --model/--tokenizer to be downloaded from Hugging Face Hub")
+    parser.add_argument("--training-mode", choices=("lora", "full"), default="lora",
+                        help="Train a LoRA adapter or every model parameter")
     parser.add_argument("--epochs",     type=int,   default=5,    help="Training epochs")
     parser.add_argument("--lr",         type=float, default=2e-5, help="Learning rate")
     parser.add_argument("--batch-size", type=int,   default=8,    help="Batch size (reduced to 8 to avoid OOM)")
     parser.add_argument("--grad-accum", type=int,   default=2,    help="Gradient accumulation steps")
-    parser.add_argument("--fp16",       action="store_true",      help="Use FP16 mixed precision")
-    parser.add_argument("--grad-ckpt",  action="store_true",      help="Enable gradient checkpointing to save VRAM")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "bf16"), default="fp32")
+    parser.add_argument(
+        "--grad-ckpt",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable gradient checkpointing to save VRAM",
+    )
     parser.add_argument("--max-length", type=int,   default=MAX_LENGTH,
                         help="Tokenizer max length (default 256)")
+    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=CKPT_DIR,
+        help="Task checkpoint root; the model name is appended automatically",
+    )
     parser.add_argument(
         "--train-path", type=str,
         default=os.path.join(DATA_DIR, "train.jsonl"),
@@ -202,7 +241,7 @@ def main():
         "--wandb-run-name", type=str, default="",
         help="W&B run name (default: auto-generated)"
     )
-    args = parser.parse_args()
+    args = parse_args_with_config(parser)
 
     if args.dry_run:
         args.epochs     = 1
@@ -210,17 +249,22 @@ def main():
         args.max_length = 64
 
     set_seed(SEED)
-    os.makedirs(CKPT_DIR,   exist_ok=True)
     os.makedirs(REPORT_DIR, exist_ok=True)
 
-    model_name = MODEL_CHOICES[args.model]
+    model_name, tokenizer_name, local_files_only = resolve_model_sources(
+        args.model, args.tokenizer, args.allow_hub
+    )
+    model_tag = os.path.basename(os.path.normpath(model_name))
+    model_output_dir = os.path.join(args.output_dir, model_tag)
     device     = "cuda" if torch.cuda.is_available() else "cpu"
 
     tag = "DRY-RUN " if args.dry_run else ""
     print("=" * 64)
-    print(f"  {tag}Fine-tune {args.model.upper()} for Vietnamese Style Classification")
+    print(f"  {tag}Fine-tune {model_tag} for Vietnamese Style Classification")
     print(f"  Backbone : {model_name}")
+    print(f"  Loading  : {'local only' if local_files_only else 'Hugging Face Hub allowed'}")
     print(f"  Device   : {device}  |  Epochs: {args.epochs}  |  LR: {args.lr}")
+    print(f"  Training : {args.training_mode}  |  Precision: {args.precision}")
     print(f"  Batch    : {args.batch_size}  |  Max-len: {args.max_length}")
     print("=" * 64)
 
@@ -229,18 +273,20 @@ def main():
     if use_wandb:
         try:
             import wandb
-            run_name = args.wandb_run_name or f"{args.model}_ep{args.epochs}_lr{args.lr}"
+            run_name = args.wandb_run_name or f"{model_tag}_ep{args.epochs}_lr{args.lr}"
             wandb.init(
                 project=args.wandb_project,
                 name=run_name,
                 config={
                     "model":       model_name,
-                    "model_key":   args.model,
+                    "tokenizer":   tokenizer_name,
+                    "allow_hub":   args.allow_hub,
                     "epochs":      args.epochs,
                     "lr":          args.lr,
                     "batch_size":  args.batch_size,
                     "grad_accum":  args.grad_accum,
-                    "fp16":        args.fp16,
+                    "precision":   args.precision,
+                    "training_mode": args.training_mode,
                     "grad_ckpt":   args.grad_ckpt,
                     "max_length":  args.max_length,
                     "num_labels":  NUM_LABELS,
@@ -271,7 +317,7 @@ def main():
         def _trim(records: list[dict], n: int) -> list[dict]:
             buckets: dict[int, list] = {}
             for r in records:
-                buckets.setdefault(r["label"], []).append(r)
+                buckets.setdefault(r["style_id"], []).append(r)
             out = []
             for v in buckets.values():
                 out.extend(v[:n])
@@ -279,10 +325,16 @@ def main():
         train_records = _trim(train_records, 4)
         val_records   = _trim(val_records,   1)
 
-    train_texts  = [r["text"]  for r in train_records]
-    train_labels = [r["label"] for r in train_records]
-    val_texts    = [r["text"]  for r in val_records]
-    val_labels   = [r["label"] for r in val_records]
+    train_texts  = [r["text"] for r in train_records]
+    train_labels = [r["style_id"] for r in train_records]
+    val_texts    = [r["text"] for r in val_records]
+    val_labels   = [r["style_id"] for r in val_records]
+
+    invalid_labels = (set(train_labels) | set(val_labels)) - set(LABEL_MAP)
+    if invalid_labels:
+        raise ValueError(
+            f"Invalid style labels: {sorted(invalid_labels)}; expected only 0, 1, 2, 3"
+        )
 
     print(f"  Train: {len(train_texts)}  |  Val: {len(val_texts)}")
     from collections import Counter
@@ -295,14 +347,30 @@ def main():
     print(f"\n[2/5] Loading {model_name} …")
     from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_name, local_files_only=local_files_only
+    )
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name,
+        local_files_only=local_files_only,
         num_labels=NUM_LABELS,
         # Pass id2label / label2id for HF inference API compatibility
-        id2label=LABEL_MAP,
-        label2id={v: k for k, v in LABEL_MAP.items()},
+        id2label=LABEL_KEYS,
+        label2id={v: k for k, v in LABEL_KEYS.items()},
     ).to(device)
+
+    if args.training_mode == "lora":
+        from peft import LoraConfig, get_peft_model
+        model = get_peft_model(
+            model,
+            LoraConfig(
+                task_type="SEQ_CLS",
+                r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                target_modules=["query", "key", "value"],
+            ),
+        )
 
     if args.grad_ckpt:
         model.gradient_checkpointing_enable()
@@ -332,22 +400,34 @@ def main():
     print(f"\n[4/5] Training for {args.epochs} epoch(s) …")
     from transformers import get_linear_schedule_with_warmup
 
-    optimizer    = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad),
+        lr=args.lr,
+        weight_decay=0.01,
+    )
     
     # Adjust total steps for gradient accumulation
-    total_steps  = (len(train_loader) // args.grad_accum) * args.epochs
+    total_steps = math.ceil(len(train_loader) / args.grad_accum) * args.epochs
     warmup_steps = max(1, total_steps // 10)
     scheduler    = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
-    scaler = torch.cuda.amp.GradScaler() if (args.fp16 and device == "cuda") else None
+    scaler = torch.amp.GradScaler("cuda") if (
+        args.precision == "fp16" and device == "cuda"
+    ) else None
 
     best_val_acc = 0.0
     best_epoch   = 0
     epoch_logs   = []
-    ckpt_path    = os.path.join(CKPT_DIR, f"best_{args.model}")
+    ckpt_path = os.path.join(
+        model_output_dir,
+        "final_adapter" if args.training_mode == "lora" else "final_model",
+    )
 
     for epoch in range(1, args.epochs + 1):
-        tr_loss, tr_acc = train_epoch(model, train_loader, optimizer, scheduler, device, scaler, args.grad_accum)
+        tr_loss, tr_acc = train_epoch(
+            model, train_loader, optimizer, scheduler, device, scaler,
+            args.grad_accum, args.precision,
+        )
 
         if has_val:
             vl_loss, vl_preds, vl_true = eval_loop(model, val_loader, device)
@@ -410,7 +490,22 @@ def main():
         return
 
     if not args.dry_run and os.path.isdir(ckpt_path):
-        model = AutoModelForSequenceClassification.from_pretrained(ckpt_path).to(device)
+        if args.training_mode == "lora":
+            from peft import PeftModel
+            base_model = AutoModelForSequenceClassification.from_pretrained(
+                model_name,
+                local_files_only=local_files_only,
+                num_labels=NUM_LABELS,
+                id2label=LABEL_KEYS,
+                label2id={v: k for k, v in LABEL_KEYS.items()},
+            )
+            model = PeftModel.from_pretrained(
+                base_model, ckpt_path, local_files_only=True
+            ).to(device)
+        else:
+            model = AutoModelForSequenceClassification.from_pretrained(
+                ckpt_path, local_files_only=True
+            ).to(device)
 
     _, final_preds, final_true = eval_loop(model, val_loader, device)
 
@@ -423,7 +518,7 @@ def main():
     cm       = confusion_matrix(final_true, final_preds)
 
     print("\n" + "=" * 64)
-    print(f"  RESULTS — {args.model.upper()} ({model_name})")
+    print(f"  RESULTS — {model_tag} ({model_name})")
     print("=" * 64)
     print(f"  Best epoch  : {best_epoch}")
     print(f"  Val accuracy: {final_acc:.4f}")
@@ -466,7 +561,10 @@ def main():
     # ── Save report ──────────────────────────────────────────────────
     report_data = {
         "model":                model_name,
-        "model_key":            args.model,
+        "tokenizer":            tokenizer_name,
+        "allow_hub":            args.allow_hub,
+        "training_mode":        args.training_mode,
+        "config":               args.config,
         "timestamp":            datetime.now(timezone.utc).isoformat(),
         "seed":                 SEED,
         "epochs":               args.epochs,
@@ -489,12 +587,14 @@ def main():
         "data_val":             args.val_path,
     }
 
-    report_path = os.path.join(REPORT_DIR, f"finetune_{args.model}_report.json")
+    report_path = os.path.join(
+        REPORT_DIR, f"finetune_{model_tag}_{args.training_mode}_report.json"
+    )
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report_data, f, ensure_ascii=False, indent=2)
 
     if use_wandb:
-        wandb.log_artifact(ckpt_path, name=f"classifier_{args.model}", type="model")
+        wandb.log_artifact(ckpt_path, name=f"classifier_{model_tag}", type="model")
         wandb.finish()
 
     print(f"\n✅  Done.")

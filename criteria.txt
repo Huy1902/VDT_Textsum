@@ -1,0 +1,71 @@
+CRITERIA = (
+    (
+        "I1",
+        "Nội dung trung tâm có phải là một sự kiện hoặc tình huống cụ thể "
+        "gắn với chủ thể, thời gian hoặc địa điểm không?",
+    ),
+    (
+        "I2",
+        "Mục đích chính có phải là giải thích hoặc tạo lập tri thức khái quát "
+        "bằng khái niệm, dữ liệu, phương pháp hoặc kết quả không?",
+    ),
+    (
+        "I3",
+        "Mục đích chính có phải là khẳng định hoặc bảo vệ một lập trường về "
+        "vấn đề xã hội hay công cộng không?",
+    ),
+    (
+        "I4",
+        "Mục đích chính có phải là thiết lập một quyết định, nhiệm vụ, thủ tục, "
+        "quyền, nghĩa vụ hoặc hiệu lực chính thức không?",
+    ),
+    (
+        "P1",
+        "Các thông tin hoặc phát ngôn về sự kiện có được quy cho những nguồn "
+        "cụ thể không?",
+    ),
+    (
+        "P2",
+        "Mức độ chắc chắn của phát biểu có được giới hạn bằng bằng chứng, điều "
+        "kiện, giả định hoặc hạn chế không?",
+    ),
+    (
+        "P3",
+        "Người viết có trực tiếp đánh giá, thuyết phục, phản bác hoặc kêu gọi "
+        "người đọc đồng thuận không?",
+    ),
+    (
+        "P4",
+        "Người viết có dùng quyền hạn thể chế để yêu cầu, giao nhiệm vụ, cho "
+        "phép, quy định hoặc cấm không?",
+    ),
+    (
+        "T1",
+        "Thông tin quan trọng nhất có được đưa lên trước, sau đó mới bổ sung "
+        "diễn biến, nguồn và bối cảnh không?",
+    ),
+    (
+        "T2",
+        "Văn bản có được tổ chức chủ yếu theo vấn đề–phương pháp–kết quả–kết "
+        "luận hoặc khái niệm–giải thích–kết luận không?",
+    ),
+    (
+        "T3",
+        "Văn bản có được tổ chức chủ yếu theo luận điểm–lý lẽ–dẫn chứng–phản "
+        "bác–kết luận hoặc lời kêu gọi không?",
+    ),
+    (
+        "T4",
+        "Văn bản có được tổ chức chủ yếu theo căn cứ–điều khoản–trách nhiệm–"
+        "thời hạn–hiệu lực không?",
+    ),
+)
+
+PROTOTYPES = {
+    "bao_chi": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+    "khoa_hoc": [0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],
+    "chinh_luan": [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0],
+    "hanh_chinh": [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+}
+
+
