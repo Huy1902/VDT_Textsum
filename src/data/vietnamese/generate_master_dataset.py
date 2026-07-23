@@ -16,6 +16,7 @@ import os
 import re
 from pathlib import Path
 
+import httpx
 from openai import AsyncOpenAI
 
 
@@ -27,6 +28,7 @@ QWEN_HOST = "https://text-sum-qwen14b-runai-text-sum.runai-inference.cyberspace.
 TEMPERATURE = 0.0
 TOP_P = 0.9
 MAX_TOKENS = 4096
+REQUEST_TIMEOUT = 180.0
 
 
 CRITERIA = (
@@ -103,6 +105,17 @@ PROTOTYPES = {
 def read_jsonl(path: Path) -> list[dict]:
     with path.open(encoding="utf-8") as file:
         return [json.loads(line) for line in file if line.strip()]
+
+
+def make_vllm_client(host: str, api_key: str) -> AsyncOpenAI:
+    """Create a client compatible with the internal vLLM endpoints."""
+
+    return AsyncOpenAI(
+        api_key=api_key,
+        base_url=f"{host.rstrip('/')}/v1",
+        http_client=httpx.AsyncClient(verify=False),
+        timeout=REQUEST_TIMEOUT,
+    )
 
 
 def strip_model_wrappers(text: str) -> str:
@@ -335,7 +348,7 @@ async def generate_annotation(
             last_error = error
             if attempt + 1 < retries:
                 await asyncio.sleep(2 ** attempt)
-    raise RuntimeError(f"Invalid {OSS_MODEL} annotation: {last_error}")
+    raise RuntimeError(f"{OSS_MODEL} annotation failed: {last_error}")
 
 
 async def generate_summary(record: dict, criteria: list[dict], client: AsyncOpenAI) -> str:
@@ -395,6 +408,7 @@ def validate_input(records: list[dict]) -> None:
 
 
 async def run(args: argparse.Namespace) -> None:
+    print(f"Loading input from {args.input} ...", flush=True)
     records = read_jsonl(args.input)
     validate_input(records)
     if args.limit is not None:
@@ -408,32 +422,53 @@ async def run(args: argparse.Namespace) -> None:
     if completed > len(records):
         raise ValueError("Output contains more rows than the current input")
     if completed == len(records):
-        print(f"Already complete: {args.output} ({completed} records)")
+        print(f"Already complete: {args.output} ({completed} records)", flush=True)
         return
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    oss_client = AsyncOpenAI(
-        api_key=os.getenv("OSS_API_KEY", "EMPTY"),
-        base_url=OSS_HOST,
+    oss_client = make_vllm_client(
+        OSS_HOST,
+        os.getenv("OSS_API_KEY", "EMPTY"),
     )
-    qwen_client = AsyncOpenAI(
-        api_key=os.getenv("QWEN_API_KEY", "EMPTY"),
-        base_url=QWEN_HOST,
+    qwen_client = make_vllm_client(
+        QWEN_HOST,
+        os.getenv("QWEN_API_KEY", "EMPTY"),
     )
     semaphore = asyncio.Semaphore(args.concurrency)
 
-    print(f"Input: {args.input} ({len(records)} records)")
-    print(f"Resume from row: {completed}")
-    print(f"Criteria model: {OSS_MODEL} @ {OSS_HOST}")
-    print(f"Summary model: {QWEN_MODEL} @ {QWEN_HOST}")
+    print(f"Input: {args.input} ({len(records)} records)", flush=True)
+    print(f"Resume from row: {completed}", flush=True)
+    print(f"Criteria model: {OSS_MODEL} @ {OSS_HOST}", flush=True)
+    print(f"Summary model: {QWEN_MODEL} @ {QWEN_HOST}", flush=True)
 
     for start in range(completed, len(records), args.batch_size):
         batch = records[start : start + args.batch_size]
-        outcomes = await asyncio.gather(
-            *[
+        batch_end = start + len(batch)
+        print(
+            f"Processing rows {start + 1}-{batch_end}/{len(records)} ...",
+            flush=True,
+        )
+        finished_in_batch = 0
+
+        def report_task_done(task: asyncio.Task) -> None:
+            nonlocal finished_in_batch
+            finished_in_batch += 1
+            status = "failed" if task.exception() is not None else "done"
+            print(
+                f"  Batch progress: {finished_in_batch}/{len(batch)} ({status})",
+                flush=True,
+            )
+
+        tasks = [
+            asyncio.create_task(
                 process_record(record, oss_client, qwen_client, semaphore)
-                for record in batch
-            ],
+            )
+            for record in batch
+        ]
+        for task in tasks:
+            task.add_done_callback(report_task_done)
+        outcomes = await asyncio.gather(
+            *tasks,
             return_exceptions=True,
         )
         errors = [value for value in outcomes if isinstance(value, Exception)]
@@ -446,9 +481,9 @@ async def run(args: argparse.Namespace) -> None:
         with args.output.open("a", encoding="utf-8") as file:
             for record in outcomes:
                 file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print(f"Completed {start + len(batch)}/{len(records)}")
+        print(f"Completed {batch_end}/{len(records)}", flush=True)
 
-    print(f"Saved completed master data to {args.output}")
+    print(f"Saved completed master data to {args.output}", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
