@@ -18,11 +18,9 @@ from pathlib import Path
 from openai import AsyncOpenAI
 
 
-DEFAULT_BASE_URL = os.getenv(
-    "API_BASE_URL",
-    "https://text-sum-qwen14b-runai-text-sum.runai-inference.cyberspace.vn/v1",
-)
-DEFAULT_MODEL = os.getenv("MODEL_NAME", "Qwen3-14B-Instruct")
+FPT_BASE_URL = os.getenv("FPT_BASE_URL", "https://mkp-api.fptcloud.jp")
+FPT_MODEL = os.getenv("FPT_MODEL", "DeepSeek-V4-Flash")
+MAX_TOKENS = 1024
 REQUEST_TIMEOUT = 180.0
 
 STYLE_CONFIG = {
@@ -58,7 +56,8 @@ STYLE_CONFIG = {
 
 SYSTEM_MESSAGE = (
     "Bạn là chuyên gia tạo dữ liệu huấn luyện tóm tắt tiếng Việt. "
-    "Bạn phải giữ nguyên sự thật trong nguồn và tuân thủ đúng cấu trúc được giao."
+    "Bạn phải giữ nguyên sự thật trong nguồn và tuân thủ đúng cấu trúc được giao. "
+    "Trả về JSON ngay lập tức, không trình bày suy luận."
 )
 
 
@@ -82,11 +81,6 @@ def append_jsonl(path: Path, records: list[dict]) -> None:
             file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def normalize_base_url(url: str) -> str:
-    url = url.rstrip("/")
-    return url if url.endswith("/v1") else f"{url}/v1"
-
-
 def strip_model_wrappers(text: str) -> str:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     text = re.sub(r"^\x60\x60\x60(?:json)?\s*", "", text, flags=re.IGNORECASE)
@@ -95,13 +89,18 @@ def strip_model_wrappers(text: str) -> str:
 
 
 def parse_json_response(text: str) -> dict:
+    raw_text = text
     text = strip_model_wrappers(text)
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", text, flags=re.DOTALL)
         if not match:
-            raise ValueError("Model did not return a JSON object")
+            preview = " ".join(raw_text.split())[:400]
+            raise ValueError(
+                "Model did not return a JSON object "
+                f"(response_chars={len(raw_text)}, preview={preview!r})"
+            )
         value = json.loads(match.group())
     if not isinstance(value, dict):
         raise ValueError("Model response must be one JSON object")
@@ -138,16 +137,20 @@ Nhãn đã được xác định, không phân loại lại:
 - Cấu trúc: {config['structure']}
 
 Yêu cầu:
-1. Chọn 2-3 câu then chốt nguyên văn hoặc sát nghĩa, đặt trong <plan>.
+1. Chọn 2-3 câu then chốt nguyên văn hoặc sát nghĩa.
 2. Viết tóm tắt trung thành, cô đọng, không thêm thông tin ngoài nguồn.
 3. Tóm tắt phải dùng đủ ba nhãn theo đúng thứ tự:
    [{labels[0]}], [{labels[1]}], [{labels[2]}].
 4. Chỉ trả về một đối tượng JSON, không Markdown hoặc giải thích.
 
-Định dạng:
+Định dạng JSON ngắn gọn:
 {{
-  "key_sentences": "<plan>\\n1. ...\\n2. ...\\n</plan>",
-  "abstractive_summary": "<summary>\\n[{labels[0]}]: ...\\n[{labels[1]}]: ...\\n[{labels[2]}]: ...\\n</summary>"
+  "plan": ["câu 1", "câu 2"],
+  "summary": {{
+    "{labels[0]}": "nội dung",
+    "{labels[1]}": "nội dung",
+    "{labels[2]}": "nội dung"
+  }}
 }}
 
 Văn bản nguồn:
@@ -155,8 +158,17 @@ Văn bản nguồn:
 
 
 def validate_generation(value: dict, style: str) -> tuple[str, str]:
-    plan = value.get("key_sentences")
-    summary = value.get("abstractive_summary")
+    labels = STYLE_CONFIG[style]["labels"]
+    plan = value.get("plan", value.get("key_sentences"))
+    if isinstance(plan, list):
+        if not 2 <= len(plan) <= 3 or not all(
+            isinstance(sentence, str) and sentence.strip() for sentence in plan
+        ):
+            raise ValueError("plan must contain 2-3 non-empty sentences")
+        plan = "<plan>\n" + "\n".join(
+            f"{index}. {sentence.strip()}"
+            for index, sentence in enumerate(plan, 1)
+        ) + "\n</plan>"
     plan_match = (
         re.search(r"<plan>\s*(.*?)\s*</plan>", plan, flags=re.DOTALL)
         if isinstance(plan, str)
@@ -164,6 +176,18 @@ def validate_generation(value: dict, style: str) -> tuple[str, str]:
     )
     if not plan_match or not plan_match.group(1).strip():
         raise ValueError("key_sentences must contain a non-empty <plan> block")
+    summary = value.get("summary", value.get("abstractive_summary"))
+    if isinstance(summary, dict):
+        missing = [
+            label
+            for label in labels
+            if not isinstance(summary.get(label), str) or not summary[label].strip()
+        ]
+        if missing:
+            raise ValueError(f"summary is missing non-empty labels: {missing}")
+        summary = "<summary>\n" + "\n".join(
+            f"[{label}]: {summary[label].strip()}" for label in labels
+        ) + "\n</summary>"
     summary_match = (
         re.search(r"<summary>\s*(.*?)\s*</summary>", summary, flags=re.DOTALL)
         if isinstance(summary, str)
@@ -173,7 +197,7 @@ def validate_generation(value: dict, style: str) -> tuple[str, str]:
         raise ValueError("abstractive_summary must contain a <summary> block")
 
     positions = []
-    for label in STYLE_CONFIG[style]["labels"]:
+    for label in labels:
         match = re.search(rf"\[{re.escape(label)}\]\s*:", summary)
         if not match:
             raise ValueError(f"Summary is missing [{label}]")
@@ -189,27 +213,26 @@ async def call_model(
     prompt: str,
     *,
     max_tokens: int,
-    retries: int,
 ) -> dict:
-    last_error = None
-    for attempt in range(retries):
-        try:
-            response = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_MESSAGE},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.0,
-                top_p=0.9,
-                max_tokens=max_tokens,
-            )
-            return parse_json_response(response.choices[0].message.content or "")
-        except Exception as error:
-            last_error = error
-            if attempt + 1 < retries:
-                await asyncio.sleep(2 ** attempt)
-    raise RuntimeError(f"{model} failed after {retries} attempts: {last_error}")
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": SYSTEM_MESSAGE},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.0,
+        top_p=0.9,
+        max_tokens=max_tokens,
+    )
+    choice = response.choices[0]
+    try:
+        return parse_json_response(choice.message.content or "")
+    except ValueError as error:
+        reasoning = getattr(choice.message, "reasoning_content", None) or ""
+        raise ValueError(
+            f"{error}; finish_reason={choice.finish_reason!r}; "
+            f"reasoning_chars={len(reasoning)}"
+        ) from error
 
 
 async def process_record(
@@ -227,7 +250,6 @@ async def process_record(
                     args.model,
                     generation_prompt(record),
                     max_tokens=args.max_tokens,
-                    retries=1,
                 )
                 plan, summary = validate_generation(value, record["style"])
                 break
@@ -236,7 +258,9 @@ async def process_record(
                 if attempt + 1 < args.retries:
                     await asyncio.sleep(2 ** attempt)
         else:
-            raise RuntimeError(f"Invalid generation: {last_error}")
+            raise RuntimeError(
+                f"Invalid generation after {args.retries} attempts: {last_error}"
+            )
 
         config = STYLE_CONFIG[record["style"]]
         return {
@@ -281,9 +305,14 @@ async def run(args: argparse.Namespace) -> None:
         print(f"Already complete: {args.output} ({len(completed)} records)")
         return
 
+    api_key = os.getenv(args.api_key_env)
+    if not api_key:
+        raise RuntimeError(
+            f"Missing FPT credential: set {args.api_key_env} before generation"
+        )
     client = AsyncOpenAI(
-        api_key=os.getenv(args.api_key_env, "EMPTY"),
-        base_url=normalize_base_url(args.base_url),
+        api_key=api_key,
+        base_url=args.base_url.rstrip("/"),
         timeout=REQUEST_TIMEOUT,
     )
     semaphore = asyncio.Semaphore(args.concurrency)
@@ -291,7 +320,7 @@ async def run(args: argparse.Namespace) -> None:
     print(f"Input: {args.input} ({len(source)} records)")
     print(f"Output: {args.output}")
     print(f"Resume from row: {len(completed)}")
-    print(f"Model: {args.model} @ {normalize_base_url(args.base_url)}")
+    print(f"Model: {args.model} @ {args.base_url.rstrip('/')}")
 
     try:
         for start in range(len(completed), len(source), args.batch_size):
@@ -330,12 +359,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=repo_root / "data" / "vietnamese" / "master_dataset.jsonl",
     )
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--api-key-env", default="QWEN_API_KEY")
+    parser.add_argument("--base-url", default=FPT_BASE_URL)
+    parser.add_argument("--model", default=FPT_MODEL)
+    parser.add_argument("--api-key-env", default="FPT_KEY")
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--overwrite", action="store_true")

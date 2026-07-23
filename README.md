@@ -2,7 +2,7 @@ Generate the Vietnamese structure dataset, then create deterministic 80/10/10
 train/validation/test splits:
 
 ```bash
-export QWEN_API_KEY=...
+export FPT_KEY=...
 python src/data/vietnamese/generate_master_dataset.py --overwrite
 python src/data/vietnamese/split_master_dataset.py
 ```
