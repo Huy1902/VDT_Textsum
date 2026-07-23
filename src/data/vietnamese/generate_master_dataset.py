@@ -142,6 +142,42 @@ Yêu cầu:
 3. Tóm tắt phải dùng đủ ba nhãn theo đúng thứ tự:
    [{labels[0]}], [{labels[1]}], [{labels[2]}].
 4. Chỉ trả về một đối tượng JSON, không Markdown hoặc giải thích.
+5. Các lỗi sai cần tránh khi tóm tắt
+
+    Văn bản chính luận:
+    - Làm mất luận đề
+    - Trung tính hóa quá mức
+    - Khái quát thành lời sáo rỗng
+    - Quy kết mạnh hơn nguồn
+    - Bỏ mất mạch phản bác
+    - Không có đường dây lý lẽ
+    - Sai thuật ngữ, cụm từ chỉ đạo, chủ trương
+    Đặc biệt: mất đối tượng ca ngợi, phê phán, trung tính hóa lập trường, bỏ khía cạnh được khen, cáo buộc cụ thể, chỉ có danh sách luận cứ mà không có cấu trúc lập luận, bỏ lời kêu gọi.
+
+    Văn bản khoa học:
+    - Dùng thuật ngữ không nhất quán
+    - Biến giả thuyết thành kết luận
+    - Biến tương quan thành nhân quả
+    - Bỏ qua điều kiện, phương pháp
+    - Gộp kết quả và diễn giải
+    - Sai thuật ngữ
+
+    Văn bản báo chí:
+    - Không làm nổi bật sự kiện mới
+    - Không rõ mốc thời gian, địa điểm
+    - Không phân biệt sự kiện với phát ngôn
+    - Trộn những sự kiện thành 1
+    - Chọn chi tiết gây sốc thay cho chi tiết quan trọng
+    - Lầm bối cảnh thành tin mới
+    Đặc biệt: sai sắc thái (vui nhộn -> khô khan, giảm sức hấp dẫn)
+
+    Văn bản hành chính:
+    - Đại từ mơ hồ
+    - Không rõ chủ thể
+    - Sai quyền, nghĩa vụ
+    - Sai thuật ngữ
+    - Từ ngữ không nhất quán
+    - Thiếu ngoại lệ
 
 Định dạng JSON ngắn gọn:
 {{

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Split the structure master dataset into train/val/test (80/10/10)."""
+"""Create canonical 80/10/10 splits and task-specific Vietnamese SFT data."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import random
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -26,6 +27,22 @@ REQUIRED_FIELDS = {
     "key_sentences",
     "abstractive_summary",
 }
+
+EXTRACTOR_SYSTEM = (
+    "Bạn là một mô hình AI chuyên trích xuất thông tin tiếng Việt. "
+    "Nhiệm vụ của bạn là xác định chuỗi cấu trúc dựa trên văn phong được yêu cầu, "
+    "sau đó trích xuất 2-3 câu then chốt nhất từ văn bản gốc."
+)
+ABSTRACTOR_ANNOTATED_SYSTEM = (
+    "Bạn là một mô hình AI chuyên tóm tắt văn bản tiếng Việt. "
+    "Bạn phải viết bản tóm tắt trừu tượng tuân thủ nghiêm ngặt chuỗi cấu trúc "
+    "được yêu cầu, sử dụng thông tin từ bản kế hoạch <plan> và văn bản gốc."
+)
+ABSTRACTOR_NATURAL_SYSTEM = (
+    "Bạn là một mô hình AI chuyên tóm tắt văn bản tiếng Việt. "
+    "Hãy viết một bản tóm tắt tự nhiên, trung thành và cô đọng từ kế hoạch "
+    "và văn bản gốc. Không xuất XML, Markdown hoặc nhãn cấu trúc."
+)
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -52,6 +69,36 @@ def text_key(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
+def naturalize_summary(summary: str) -> str:
+    """Remove wrappers and line-leading structure labels from a summary."""
+    summary_match = re.search(r"<summary>(.*?)</summary>", summary, flags=re.DOTALL)
+    if summary_match:
+        summary = summary_match.group(1)
+    summary = re.sub(r"</?summary>", "", summary, flags=re.IGNORECASE)
+    summary = re.sub(r"^\s*\[[^\]]+\]\s*:?\s*", "", summary, flags=re.MULTILINE)
+    summary = re.sub(r"</?[^>]+>", "", summary)
+    return " ".join(summary.split())
+
+
+def add_natural_reference(record: dict) -> dict:
+    """Prefer an existing reference; otherwise naturalize the teacher annotation."""
+    reference = record.get("reference")
+    if isinstance(reference, str) and reference.strip():
+        natural = naturalize_summary(reference)
+        source = record.get("reference_source") or "reference"
+    else:
+        natural = naturalize_summary(record["abstractive_summary"])
+        model = record.get("generation_model") or "teacher"
+        source = f"teacher:{model}"
+    if not natural:
+        raise ValueError("Could not create a natural summary")
+    return {
+        **record,
+        "natural_summary": natural,
+        "natural_summary_source": source,
+    }
+
+
 def validate_master(records: list[dict]) -> None:
     seen_texts = set()
     for index, record in enumerate(records):
@@ -64,7 +111,12 @@ def validate_master(records: list[dict]) -> None:
             or record["style_id"] != STYLE_TO_ID[style_key]
         ):
             raise ValueError(f"Row {index} has an invalid style_key/style_id pair")
-        for field in ("source_text", "target_structure", "key_sentences", "abstractive_summary"):
+        for field in (
+            "source_text",
+            "target_structure",
+            "key_sentences",
+            "abstractive_summary",
+        ):
             if not isinstance(record[field], str) or not record[field].strip():
                 raise ValueError(f"Row {index} has empty {field}")
         if "<plan>" not in record["key_sentences"]:
@@ -79,7 +131,6 @@ def validate_master(records: list[dict]) -> None:
 
 
 def split_targets(size: int) -> dict[str, int]:
-    """Return deterministic integer targets summing exactly to size."""
     val_size = round(size * SPLIT_RATIOS["val"])
     test_size = round(size * SPLIT_RATIOS["test"])
     return {
@@ -93,11 +144,15 @@ def split_style_groups(
     records: list[dict],
     rng: random.Random,
 ) -> dict[str, list[dict]]:
-    """Keep topic groups together while approaching each style's 80/10/10 targets."""
+    """Keep topic groups together while approaching per-style 80/10/10 targets."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for record in records:
         group = record.get("group")
-        group_key = f"group:{group}" if group else f"text:{text_key(record['source_text'])}"
+        group_key = (
+            f"group:{group}"
+            if group
+            else f"text:{text_key(record['source_text'])}"
+        )
         groups[group_key].append(record)
 
     shuffled = list(groups.values())
@@ -179,6 +234,96 @@ def verify_splits(splits: dict[str, list[dict]], total: int) -> None:
                 seen_groups[group] = split_name
 
 
+def classifier_record(record: dict) -> dict:
+    return {
+        "text": record["source_text"],
+        "label": record["style_id"],
+        "style_key": record["style_key"],
+    }
+
+
+def extractor_record(record: dict) -> dict:
+    return {
+        "messages": [
+            {"role": "system", "content": EXTRACTOR_SYSTEM},
+            {
+                "role": "user",
+                "content": (
+                    f"[Văn phong: {record['origin_style']}]\n\n"
+                    f"Văn bản gốc:\n{record['source_text']}"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": (
+                    f"[Cấu trúc: {record['target_structure']}]\n\n"
+                    f"{record['key_sentences']}"
+                ),
+            },
+        ],
+        "style_key": record["style_key"],
+        "domain": record.get("domain"),
+    }
+
+
+def abstractor_user(record: dict) -> str:
+    return (
+        f"[Văn phong: {record['origin_style']}]\n"
+        f"[Cấu trúc: {record['target_structure']}]\n\n"
+        f"{record['key_sentences']}\n\n"
+        f"Văn bản gốc:\n{record['source_text']}"
+    )
+
+
+def annotated_abstractor_record(record: dict) -> dict:
+    return {
+        "messages": [
+            {"role": "system", "content": ABSTRACTOR_ANNOTATED_SYSTEM},
+            {"role": "user", "content": abstractor_user(record)},
+            {"role": "assistant", "content": record["abstractive_summary"]},
+        ],
+        "style_key": record["style_key"],
+        "summary_source": f"teacher:{record.get('generation_model') or 'unknown'}",
+    }
+
+
+def natural_abstractor_record(record: dict) -> dict:
+    return {
+        "messages": [
+            {"role": "system", "content": ABSTRACTOR_NATURAL_SYSTEM},
+            {"role": "user", "content": abstractor_user(record)},
+            {"role": "assistant", "content": record["natural_summary"]},
+        ],
+        "style_key": record["style_key"],
+        "summary_source": record["natural_summary_source"],
+    }
+
+
+def write_task_data(
+    output_root: Path,
+    splits: dict[str, list[dict]],
+) -> None:
+    """Write train/val data for every fine-tuning task."""
+    formatters = {
+        "classifier": classifier_record,
+        "extractor": extractor_record,
+        "abstractor_annotated": annotated_abstractor_record,
+        "abstractor_natural": natural_abstractor_record,
+    }
+    for task, formatter in formatters.items():
+        for split_name in ("train", "val"):
+            formatted = [formatter(record) for record in splits[split_name]]
+            write_jsonl(output_root / task / f"{split_name}.jsonl", formatted)
+
+
+def report_split(name: str, records: list[dict]) -> None:
+    styles = Counter(record["style_key"] for record in records)
+    sources = Counter(record["natural_summary_source"] for record in records)
+    print(f"{name:>5}: {len(records):4d}")
+    print(f"       styles={dict(sorted(styles.items()))}")
+    print(f"       summary_sources={dict(sorted(sources.items()))}")
+
+
 def parse_args() -> argparse.Namespace:
     repo_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -198,17 +343,19 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    records = read_jsonl(args.input)
+    records = [add_natural_reference(record) for record in read_jsonl(args.input)]
     splits = split_records(records, args.seed)
     verify_splits(splits, len(records))
 
+    split_root = args.output_dir / "splits"
     print(f"Master: {len(records)} records")
-    for name, records_in_split in splits.items():
-        output = args.output_dir / f"{name}.jsonl"
-        write_jsonl(output, records_in_split)
-        styles = Counter(record["style_key"] for record in records_in_split)
-        print(f"{name:>5}: {len(records_in_split):4d} -> {output}")
-        print(f"       styles={dict(sorted(styles.items()))}")
+    for split_name, records_in_split in splits.items():
+        write_jsonl(split_root / f"{split_name}.jsonl", records_in_split)
+        report_split(split_name, records_in_split)
+
+    write_task_data(args.output_dir, splits)
+    print(f"Canonical splits: {split_root}")
+    print("Task datasets: classifier, extractor, abstractor_annotated, abstractor_natural")
 
 
 if __name__ == "__main__":

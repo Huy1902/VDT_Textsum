@@ -18,7 +18,7 @@ from training_config import parse_args_with_config
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
-DATA_DIR = os.path.join(REPO_ROOT, "data", "vietnamese")
+DATA_DIR = os.path.join(REPO_ROOT, "data", "vietnamese", "extractor")
 DEFAULT_OUT = os.path.join(REPO_ROOT, "checkpoints", "extractor")
 
 DEFAULT_MODEL = os.path.join(REPO_ROOT, "models", "Qwen2.5-0.5B-Instruct")

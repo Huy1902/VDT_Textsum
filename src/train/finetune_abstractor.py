@@ -18,7 +18,7 @@ from training_config import parse_args_with_config
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
-DATA_DIR = os.path.join(REPO_ROOT, "data", "vietnamese")
+DATA_DIR = os.path.join(REPO_ROOT, "data", "vietnamese", "abstractor_annotated")
 DEFAULT_OUT = os.path.join(REPO_ROOT, "checkpoints", "abstractor")
 
 DEFAULT_MODEL = os.path.join(REPO_ROOT, "models", "Qwen2.5-0.5B-Instruct")
@@ -64,6 +64,44 @@ def build_abstractor_messages(example: dict) -> list[dict]:
                 "Bạn phải viết bản tóm tắt trừu tượng tuân thủ nghiêm ngặt chuỗi "
                 "cấu trúc được yêu cầu, sử dụng thông tin từ bản kế hoạch <plan> "
                 "và văn bản gốc."
+                """
+                Các lỗi sai cần tránh khi tóm tắt
+
+                Văn bản chính luận:
+                - Làm mất luận đề
+                - Trung tính hóa quá mức
+                - Khái quát thành lời sáo rỗng
+                - Quy kết mạnh hơn nguồn
+                - Bỏ mất mạch phản bác
+                - Không có đường dây lý lẽ
+                - Sai thuật ngữ, cụm từ chỉ đạo, chủ trương
+                Đặc biệt: mất đối tượng ca ngợi, phê phán, trung tính hóa lập trường, bỏ khía cạnh được khen, cáo buộc cụ thể, chỉ có danh sách luận cứ mà không có cấu trúc lập luận, bỏ lời kêu gọi.
+
+                Văn bản khoa học:
+                - Dùng thuật ngữ không nhất quán
+                - Biến giả thuyết thành kết luận
+                - Biến tương quan thành nhân quả
+                - Bỏ qua điều kiện, phương pháp
+                - Gộp kết quả và diễn giải
+                - Sai thuật ngữ
+
+                Văn bản báo chí:
+                - Không làm nổi bật sự kiện mới
+                - Không rõ mốc thời gian, địa điểm
+                - Không phân biệt sự kiện với phát ngôn
+                - Trộn những sự kiện thành 1
+                - Chọn chi tiết gây sốc thay cho chi tiết quan trọng
+                - Lầm bối cảnh thành tin mới
+                Đặc biệt: sai sắc thái (vui nhộn -> khô khan, giảm sức hấp dẫn)
+
+                Văn bản hành chính:
+                - Đại từ mơ hồ
+                - Không rõ chủ thể
+                - Sai quyền, nghĩa vụ
+                - Sai thuật ngữ
+                - Từ ngữ không nhất quán
+                - Thiếu ngoại lệ
+                """
             ),
         },
         {
