@@ -20,7 +20,7 @@ from openai import AsyncOpenAI
 
 FPT_BASE_URL = os.getenv("FPT_BASE_URL", "https://mkp-api.fptcloud.jp")
 FPT_MODEL = os.getenv("FPT_MODEL", "DeepSeek-V4-Flash")
-MAX_TOKENS = 1024
+MAX_TOKENS = 4096
 REQUEST_TIMEOUT = 180.0
 
 STYLE_CONFIG = {
